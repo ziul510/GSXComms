@@ -74,6 +74,19 @@ type RemoteServiceDetail struct {
 	Connected RemoteGPUConnection `json:"connected,omitempty"`
 }
 
+// Keep the subscription alive when optional service detail is not an object
+func (detail *RemoteServiceDetail) UnmarshalJSON(data []byte) error {
+	type wireDetail RemoteServiceDetail
+	var value wireDetail
+	if len(data) != 0 && data[0] == '{' {
+		if err := json.Unmarshal(data, &value); err != nil {
+			return err
+		}
+	}
+	*detail = RemoteServiceDetail(value)
+	return nil
+}
+
 // RemoteGPUConnection distinguishes a reported false from an absent value
 type RemoteGPUConnection string
 

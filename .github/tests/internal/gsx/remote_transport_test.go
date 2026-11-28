@@ -260,7 +260,10 @@ func TestRemoteOrderedStateAndCorrelatedCommands(t *testing.T) {
 	defer cancelRequest()
 	freshRequest := remoteTestCommand(func() error { return remote.Trigger(requestContext, fresh.Generation, "Departure") })
 	frame := remoteTestRead(t, conn, "service.trigger")
+	// Wait for the local write to finish so cancellation only interrupts the result wait
+	remote.mu.Lock()
 	cancelRequest()
+	remote.mu.Unlock()
 	if err := remoteTestCommandResult(t, freshRequest); !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel after a fresh service request reached Couatl = %v", err)
 	}
@@ -282,6 +285,7 @@ func TestRemoteGPUConnectionDetail(t *testing.T) {
 		`{"v":1,"type":"snapshot","services":[{"id":"GPU","state":"performing","detail":{"connected":true}}]}`,
 	)
 	state := remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Ready })
+	generation := state.Generation
 	if got := state.Services["GPU"].Detail.Connected; got != GPUConnected {
 		t.Fatalf("initial GPU connection = %q", got)
 	}
@@ -292,13 +296,19 @@ func TestRemoteGPUConnectionDetail(t *testing.T) {
 		{`,"detail":{"connected":false}`, GPUDisconnected},
 		{`,"detail":{"connected":"false"}`, GPUConnectionUnknown},
 		{`,"detail":{"connected":null}`, GPUConnectionUnknown},
+		{`,"detail":{"connected":0,"phase":"stale"}`, GPUConnectionUnknown},
+		{`,"detail":null`, GPUConnectionUnknown},
+		{`,"detail":[]`, GPUConnectionUnknown},
+		{`,"detail":"unavailable"`, GPUConnectionUnknown},
 		{"", GPUConnectionUnknown},
+		{`,"detail":{"connected":true,"phase":"ready"}`, GPUConnected},
 	} {
 		revision := state.ServicesRevision
 		remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/services","value":[{"id":"GPU","state":"performing"`+test.detail+`}]}`)
 		state = remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.ServicesRevision > revision })
-		if got := state.Services["GPU"].Detail.Connected; !state.Ready || got != test.want {
-			t.Fatalf("GPU detail %q: ready = %t, connection = %q, want %q", test.detail, state.Ready, got, test.want)
+		if got := state.Services["GPU"].Detail.Connected; !state.Ready || state.Generation != generation || got != test.want {
+			t.Fatalf("GPU detail %q: ready = %t, generation = %d, connection = %q, want generation %d and connection %q",
+				test.detail, state.Ready, state.Generation, got, generation, test.want)
 		}
 	}
 }
