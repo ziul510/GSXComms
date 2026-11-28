@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/ziul510/GSXCommsGo/internal/gsx"
 	"golang.org/x/sys/windows"
@@ -304,13 +305,38 @@ func (c *menuControl) answer(ctx context.Context, s gsx.RemoteSnapshot, token ui
 	return err == nil
 }
 
+// Match the Win32 INPUT_RECORD header and its KEY_EVENT_RECORD union member
+type consoleInputRecord struct {
+	eventType                   uint16
+	_                           uint16
+	keyDown                     int32
+	repeat, virtualKey, scanKey uint16
+	character                   uint16
+	controlKeys                 uint32
+}
+
+// Use the Unicode field so an extended key cannot consume a printable character
+func (r consoleInputRecord) typedCharacter() rune {
+	const keyEvent = 1
+	if r.eventType == keyEvent && r.keyDown != 0 {
+		return rune(r.character)
+	}
+	return 0
+}
+
 func console(ctx context.Context, c *menuControl) {
-	// Read single keystrokes so the menu stays interactive without Enter
-	crt := windows.NewLazySystemDLL("msvcrt.dll")
-	hit, read := crt.NewProc("_kbhit"), crt.NewProc("_getwch")
-	if hit.Find() != nil || read.Find() != nil {
+	// Keep console input available when standard input is redirected
+	consoleName, _ := windows.UTF16PtrFromString("CONIN$")
+	inputHandle, err := windows.CreateFile(consoleName, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
 		return
 	}
+	defer windows.CloseHandle(inputHandle)
+	kernel := windows.NewLazySystemDLL("kernel32.dll")
+	pending := kernel.NewProc("GetNumberOfConsoleInputEvents")
+	read := kernel.NewProc("ReadConsoleInputW")
+	var events [64]consoleInputRecord
 	fmt.Print("\x1b[2J\x1b[H")
 	t := time.NewTicker(100 * time.Millisecond)
 	defer t.Stop()
@@ -325,14 +351,24 @@ func console(ctx context.Context, c *menuControl) {
 			return
 		case <-t.C:
 		}
-		for key, _, _ := hit.Call(); key != 0; key, _, _ = hit.Call() {
-			k, _, _ := read.Call()
-			last = time.Now()
-			// Consume the second code unit of an extended key
-			if k == 0 || k == 224 {
-				_, _, _ = read.Call()
+		var count uint32
+		ok, _, _ := pending.Call(uintptr(inputHandle), uintptr(unsafe.Pointer(&count)))
+		if ok == 0 {
+			return
+		}
+		// Read only pending records so the menu redraw and idle timer keep running
+		if count > 0 {
+			ok, _, _ = read.Call(uintptr(inputHandle), uintptr(unsafe.Pointer(&events[0])), uintptr(min(count, uint32(len(events)))), uintptr(unsafe.Pointer(&count)))
+			if ok == 0 {
+				return
+			}
+		}
+		for _, event := range events[:count] {
+			k := event.typedCharacter()
+			if k == 0 {
 				continue
 			}
+			last = time.Now()
 			if p := prompt.Prompt; p != nil {
 				if c.answered == (promptRef{prompt.Generation, p.Token}) {
 					continue

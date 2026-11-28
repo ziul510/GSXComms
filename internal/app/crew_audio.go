@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -375,6 +376,14 @@ type crewMute struct {
 type muteWindow struct {
 	ready  chan struct{}
 	cancel context.CancelFunc
+}
+
+// Start the mute grace period when Couatl may have acted on a selection
+func (s *state) muteAfterSelection(prefs config.Values, err error) {
+	if prefs != nil && (err == nil || errors.Is(err, gsx.ErrOutcomeUnknown)) {
+		_, release := s.muteCrew(s.ctx, prefs, 20*time.Second)
+		release()
+	}
 }
 
 // Hold the watchdog through overlapping commands and audio plus the grace period

@@ -29,6 +29,8 @@ type fakeCouatl struct {
 	calls   []any
 	trigger func(string) error
 	pick    func(int) error
+	open    func()
+	answer  func(string)
 }
 
 func (f *fakeCouatl) Snapshot() gsx.RemoteSnapshot {
@@ -88,6 +90,10 @@ func (f *fakeCouatl) advanceService(id string) {
 
 func (f *fakeCouatl) OpenMenu(_ context.Context, gen uint64) error {
 	f.record("open")
+	if f.open != nil {
+		f.open()
+		return nil
+	}
 	f.update(func(live *gsx.RemoteSnapshot) {
 		live.Menu = testPage(live.Menu.Revision+1, "Ramp", "Boarding", "Catering")
 	})
@@ -123,6 +129,9 @@ func (f *fakeCouatl) SubmitInput(_ context.Context, gen, token uint64, text stri
 		return gsx.ErrStaleState
 	}
 	f.record(text)
+	if f.answer != nil {
+		f.answer(text)
+	}
 	return nil
 }
 
@@ -317,6 +326,123 @@ func TestOperatorSelectionIsSilentAndLeavesFuelQuestion(t *testing.T) {
 	}
 }
 
+func TestAlreadyOpenOperatorIsSelectedBeforeService(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.cfg.Put("auto_select_operator", true)
+	f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(1, "Choose your operator", "Company", "GSX Choice")
+	})
+	s.submit("request refueling")
+	runQueued(t, s, s.jobs)
+	if got := f.recorded(); !slices.Equal(got, []any{1}) {
+		t.Fatalf("operator calls = %v, want one pick and no service", got)
+	}
+}
+
+func TestAutomaticOperatorPickRechecksGateAndKeepsRejectedPageEligible(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		speed float64
+		want  []any
+	}{
+		{"too fast", 80, []any{"Refueling"}},
+		{"definitive rejection", 10, []any{"Refueling", 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := testCouatlState(t)
+			s.cfg.Put("auto_select_operator", true)
+			s.cfg.Put("simulation_mode", false)
+			s.telemetryOnline.Store(true)
+			s.groundSpeed.Store(&speedReading{10, time.Now()})
+			f.trigger = func(id string) error {
+				f.advanceService(id)
+				s.groundSpeed.Store(&speedReading{tc.speed, time.Now()})
+				f.update(func(live *gsx.RemoteSnapshot) {
+					live.Menu = testPage(1, "Choose your operator", "Company", "GSX Choice")
+				})
+				return nil
+			}
+			f.pick = func(int) error { return gsx.ErrStaleState }
+			s.submit("request refueling")
+			runQueued(t, s, s.jobs)
+			if got := f.recorded(); !slices.Equal(got, tc.want) || s.sameOperatorAttempt(f.Snapshot()) {
+				t.Fatalf("operator calls = %v, want %v without recording an attempt", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPresetCanTriggerServiceThatReleasesWaitingStep(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true, Services: []string{"BOARDING", "JETWAY"}}})
+	f.trigger = func(id string) error {
+		f.advanceService(id)
+		if id == "Boarding" {
+			f.update(func(live *gsx.RemoteSnapshot) {
+				live.Services = maps.Clone(live.Services)
+				service := live.Services[id]
+				service.Waiting, service.StatusText = true, "Waiting for jetway"
+				live.Services[id] = service
+				live.ServicesRevision++
+			})
+		}
+		return nil
+	}
+	s.submit("prepare ramp")
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	s.runJob(ctx, <-s.jobs)
+	if got := f.recorded(); !slices.Equal(got, []any{"Boarding", "OperateJetways"}) {
+		t.Fatalf("preset calls = %v", got)
+	}
+}
+
+func TestPresetAnswersTextWhileOperatorRowsStillVisible(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.cfg.Put("auto_select_operator", true)
+	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true, Services: []string{"REFUELING", "CATERING"}}})
+	f.trigger = func(id string) error {
+		f.advanceService(id)
+		if id == "Refueling" {
+			f.update(func(live *gsx.RemoteSnapshot) {
+				live.Menu = testPage(1, "Choose your operator", "Company", "GSX Choice")
+			})
+		}
+		return nil
+	}
+	shown := make(chan gsx.RemoteSnapshot, 1)
+	f.pick = func(int) error {
+		shown <- f.update(func(live *gsx.RemoteSnapshot) {
+			live.Prompt = &gsx.RemotePrompt{Token: 1, Title: "Stand", Default: "A12"}
+		})
+		return nil
+	}
+	f.answer = func(string) {
+		f.update(func(live *gsx.RemoteSnapshot) {
+			live.Prompt, live.Menu = nil, gsx.RemoteMenu{Revision: 2}
+		})
+	}
+	s.submit("prepare ramp")
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runJob(ctx, <-s.jobs)
+	}()
+	select {
+	case page := <-shown:
+		s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: page})
+		s.answerPrompt(page, false)
+	case <-ctx.Done():
+		t.Fatal("automatic operator pick did not reach the text prompt")
+	}
+	<-done
+	if got := f.recorded(); !slices.Equal(got, []any{"Refueling", 1, "A12", "Catering"}) {
+		t.Fatalf("preset calls = %v", got)
+	}
+}
+
 func TestOperatorChoiceIsNotRepeatedForAnIdenticalMenuPatch(t *testing.T) {
 	s, f := testCouatlState(t)
 	s.cfg.Put("auto_select_operator", true)
@@ -440,11 +566,147 @@ func TestTypedReadoutPrecedesTransmissionGates(t *testing.T) {
 	}
 }
 
-func TestPresetKeepsReadoutBetweenServiceUpdates(t *testing.T) {
+func TestMenuRoutingKeepsExistingCommandPrecedence(t *testing.T) {
+	t.Run("whole words", func(t *testing.T) {
+		s, f := testCouatlState(t)
+		f.update(func(live *gsx.RemoteSnapshot) {
+			live.Menu = testPage(1, "Ramp", "Prepare for pushback", "Confirm good engine start")
+		})
+		s.submit("back")
+		runQueued(t, s, s.jobs)
+		if got := f.recorded(); len(got) != 0 {
+			t.Fatalf("subword produced a selection: %v", got)
+		}
+	})
+	t.Run("bare slot before preset", func(t *testing.T) {
+		s, f := testCouatlState(t)
+		s.cfg.Put("presets", []config.Preset{{Name: "Gate", Codeword: "one", Enabled: true, Services: []string{"JETWAY"}}})
+		page := f.update(func(live *gsx.RemoteSnapshot) {
+			live.Menu = testPage(1, "Ramp", "Boarding", "Catering")
+		})
+		s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: page})
+		s.overlay = true
+		s.submit("one")
+		runQueued(t, s, s.jobs)
+		if got := f.recorded(); !slices.Equal(got, []any{0}) {
+			t.Fatalf("bare slot calls = %v, want [0]", got)
+		}
+	})
+	t.Run("custom vocabulary", func(t *testing.T) {
+		s, f := testCouatlState(t)
+		path := filepath.Join(s.dir, "words.json")
+		if err := os.WriteFile(path, []byte("{\"CHOCKS\":{\"keywords\":[\"wheel blocks\"]}}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.update(func(live *gsx.RemoteSnapshot) {
+			live.Menu = testPage(1, "Ramp", "Remove wheel blocks", "Boarding")
+		})
+		s.submit("wheel blocks")
+		runQueued(t, s, s.jobs)
+		if got := f.recorded(); !slices.Equal(got, []any{0}) {
+			t.Fatalf("custom vocabulary calls = %v, want [0]", got)
+		}
+	})
+}
+
+func TestUnmatchedSubmenuNavigationRestoresOriginalPage(t *testing.T) {
 	s, f := testCouatlState(t)
-	s.cfg.Put(config.MenuReadoutSetting, true)
-	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true,
-		Services: []string{"REFUELING", config.ReadMenuAction, "CATERING"}}})
+	f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(1, "Ramp", "Boarding", "Additional Services")
+	})
+	f.pick = func(index int) error {
+		f.update(func(live *gsx.RemoteSnapshot) {
+			if live.Menu.Title == "Ramp" {
+				live.Menu = testPage(2, "Additional Services", "Potable Water", "Back")
+			} else {
+				live.Menu = testPage(3, "Ramp", "Boarding", "Additional Services")
+			}
+		})
+		return nil
+	}
+	s.submit("nonexistent service")
+	runQueued(t, s, s.jobs)
+	if got := f.recorded(); !slices.Equal(got, []any{1, 1}) || f.Snapshot().Menu.Title != "Ramp" {
+		t.Fatalf("submenu calls = %v, final menu = %q, log = %v", got, f.Snapshot().Menu.Title, s.lines)
+	}
+}
+
+func TestHideWhileMenuRowsArePending(t *testing.T) {
+	s, f := testCouatlState(t)
+	visible := make(chan gsx.RemoteSnapshot, 1)
+	f.open = func() {
+		visible <- f.update(func(live *gsx.RemoteSnapshot) {
+			live.Menu = gsx.RemoteMenu{Visible: true, Revision: 1}
+		})
+	}
+	s.toggleMenu()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 2 {
+			select {
+			case job := <-s.answers:
+				s.runJob(ctx, job)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	select {
+	case page := <-visible:
+		s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: page})
+		s.toggleMenu()
+		f.update(func(live *gsx.RemoteSnapshot) {
+			live.Menu = testPage(2, "Ramp", "Boarding")
+		})
+	case <-ctx.Done():
+		t.Fatal("menu visibility never arrived")
+	}
+	<-done
+	if got := f.recorded(); !slices.Equal(got, []any{"open", "close"}) || f.Snapshot().Menu.Visible {
+		t.Fatalf("overlay calls = %v, wanted the opened page closed", got)
+	}
+}
+
+func TestServiceDispatchExtendsMuteWindow(t *testing.T) {
+	s, _ := testCouatlState(t)
+	s.cfg.Put("mute_gsx_audio_during_crew_voice", true)
+	s.crewMute.window = &muteWindow{ready: make(chan struct{}), cancel: func() {}}
+	t.Cleanup(func() {
+		s.crewMute.Lock()
+		defer s.crewMute.Unlock()
+		s.crewMute.stop()
+	})
+	s.submit("request refueling")
+	runQueued(t, s, s.jobs)
+	s.crewMute.Lock()
+	defer s.crewMute.Unlock()
+	if s.crewMute.until.IsZero() {
+		t.Fatal("accepted service command did not extend the Couatl mute window")
+	}
+}
+
+func TestPTTRecognizesOnlyTheCurrentPromptFocus(t *testing.T) {
+	s, f := testCouatlState(t)
+	page := f.update(func(live *gsx.RemoteSnapshot) {
+		live.Prompt = &gsx.RemotePrompt{Token: 2, Title: "Stand"}
+	})
+	s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: page})
+	s.main.SetFocus("gsx-overlay:" + promptInputID(2))
+	if !s.promptInputFocused() {
+		t.Fatal("focused prompt was not recognized")
+	}
+	s.main.SetFocus("gsx-overlay:" + promptInputID(1))
+	if s.promptInputFocused() {
+		t.Fatal("stale prompt focus suppressed PTT")
+	}
+}
+
+// Use verified-size model files to test readout scheduling without starting Kokoro
+func installTestReadoutModel(t *testing.T, s *state) {
+	t.Helper()
 	model, _ := models.Lookup("kokoro")
 	base := model.Directory(s.dir)
 	for _, entry := range model.Files {
@@ -462,6 +724,14 @@ func TestPresetKeepsReadoutBetweenServiceUpdates(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, ".verified"), []byte(model.Revision), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestPresetKeepsReadoutBetweenServiceUpdates(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.cfg.Put(config.MenuReadoutSetting, true)
+	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true,
+		Services: []string{"REFUELING", config.ReadMenuAction, "CATERING"}}})
+	installTestReadoutModel(t, s)
 	page := f.update(func(live *gsx.RemoteSnapshot) { live.Menu = testPage(1, "Ramp", "Refuel", "Catering") })
 	s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: page})
 	f.trigger = func(id string) error {
@@ -478,6 +748,42 @@ func TestPresetKeepsReadoutBetweenServiceUpdates(t *testing.T) {
 	queue := s.audioQueue
 	if len(queue) != 3 || queue[1].readout != "One: Refuel. Two: Catering." || queue[1].gsxGeneration == nil || *queue[1].gsxGeneration != 1 {
 		t.Fatalf("preset audio order: %+v", queue)
+	}
+}
+
+func TestReadoutWaitsForRowsAfterAcknowledgedPick(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.cfg.Put(config.MenuReadoutSetting, true)
+	s.cfg.Put("gsx_menu_reader_keyword", "read menu")
+	installTestReadoutModel(t, s)
+	page := f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(1, "Ramp", "Refuel", "Boarding")
+	})
+	f.pick = func(int) error { return nil }
+	s.selectMenuRow(page, 0)
+	runQueued(t, s, s.answers)
+	s.submit("read menu")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runJob(s.ctx, <-s.jobs)
+	}()
+	select {
+	case <-done:
+		t.Fatal("readout finished before the selected page changed")
+	case <-time.After(60 * time.Millisecond):
+	}
+	f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(2, "Fuel", "50 percent", "100 percent")
+	})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("readout did not resume after new rows arrived")
+	}
+	s.main.FrameFn()
+	if queue := s.audioQueue; len(queue) != 1 || queue[0].readout != "One: 50 percent. Two: 100 percent." {
+		t.Fatalf("readout did not queue exactly the updated fuel choices")
 	}
 }
 

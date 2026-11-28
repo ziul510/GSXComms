@@ -327,8 +327,7 @@ func (r *Remote) applyBaseline(s *remoteSession, frame remoteFrame) {
 	r.state.Menu.Visible = frame.MenuShown
 	r.state.Menu.replace(frame.Menu)
 	r.setPromptLocked(frame.Prompt)
-	r.state.Services = servicesByID(frame.Services)
-	r.state.ServicesRevision++
+	r.setServicesLocked(frame.Services)
 	r.publishLocked(true, true)
 }
 
@@ -368,13 +367,24 @@ func (r *Remote) applyPatch(path string, data []byte) error {
 			return err
 		}
 		baseline, servicesChanged = r.state.Services == nil && services != nil, true
-		r.state.Services = servicesByID(services)
-		r.state.ServicesRevision++
+		r.setServicesLocked(services)
 	default:
 		return nil
 	}
 	r.publishLocked(baseline, servicesChanged)
 	return nil
+}
+
+// Only an update to the requested service can lift its repeat guard early
+func (r *Remote) setServicesLocked(services []RemoteService) {
+	next := servicesByID(services)
+	for id, attempt := range r.serviceAttempts {
+		if !next[id].Equal(r.state.Services[id]) {
+			attempt.observed = true
+		}
+	}
+	r.state.Services = next
+	r.state.ServicesRevision++
 }
 
 // disconnect clears the socket and preserves a restart reported by Couatl

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"github.com/ziul510/GSXCommsGo/internal/config"
 	"github.com/ziul510/GSXCommsGo/internal/gsx"
 )
 
@@ -189,7 +190,8 @@ func (s *state) menuFor(ctx context.Context, generation uint64) (gsx.RemoteSnaps
 	if opened && errors.Is(err, context.DeadlineExceeded) {
 		err = errors.Join(gsx.ErrOutcomeUnknown, err)
 	}
-	return current, opened && current.Prompt == nil && err == nil, err
+	// Keep ownership of a confirmed open even if its rows timed out
+	return current, opened && current.Ready && current.Generation == generation && current.Menu.Visible && current.Prompt == nil, err
 }
 
 // Capture notification before snapshot to avoid missing an update in between
@@ -242,8 +244,10 @@ func (s *state) toggleMenu() {
 	current := s.live
 	if s.overlay {
 		page := remotePage(current)
+		// Visibility can arrive before the rows of the menu we just opened
+		opening := !current.Menu.Visible || len(current.Menu.Entries) == 0
 		if s.enqueue(current.Generation, true, func(ctx context.Context) {
-			if owned := s.actions.owned; owned != nil && (*owned == page || !current.Menu.Visible && owned.generation == current.Generation) {
+			if owned := s.actions.owned; owned != nil && (*owned == page || opening && owned.generation == current.Generation) {
 				if err := s.closeOwned(ctx, *owned); err != nil {
 					s.reportRemote("Could not close the GSX menu", err)
 				}
@@ -271,7 +275,7 @@ func (s *state) toggleMenu() {
 }
 
 // Acknowledgment prevents a second click while the displayed page catches up
-func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int) error {
+func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, prefs config.Values) error {
 	ref := remotePage(page)
 	if s.actions.picked != nil && *s.actions.picked == ref {
 		return gsx.ErrStaleState
@@ -286,6 +290,7 @@ func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int) er
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		err := s.remote.Pick(ctx, ref.generation, ref.revision, index)
+		s.muteAfterSelection(prefs, err)
 		if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
 			s.actions.picked, s.actions.owned = &ref, nil
 		}
@@ -300,8 +305,9 @@ func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int) er
 // Select the row the pilot clicked, even if the window has since redrawn
 func (s *state) selectMenuRow(page gsx.RemoteSnapshot, index int) {
 	prefs := s.cfg.Copy()
+	s.publishTransmissionPolicy()
 	s.enqueue(page.Generation, true, func(ctx context.Context) {
-		if err := s.pick(ctx, page, index); err != nil {
+		if err := s.pick(ctx, page, index, prefs); err != nil {
 			s.reportRemote("Could not select the GSX menu item", err)
 			return
 		}

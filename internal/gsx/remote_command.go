@@ -58,7 +58,7 @@ type remoteCommand struct {
 
 // remoteServiceAttempt protects one service until the next authoritative update
 type remoteServiceAttempt struct {
-	revision   uint64
+	observed   bool
 	inFlight   bool
 	retryAfter time.Time
 }
@@ -77,7 +77,7 @@ func (r *Remote) Trigger(ctx context.Context, generation uint64, serviceID strin
 			return nil, fmt.Errorf("%w: %s", ErrServiceUnavailable, serviceID)
 		}
 		if prior := r.serviceAttempts[serviceID]; prior != nil {
-			awaitingUpdate := prior.revision == state.ServicesRevision && (prior.retryAfter.IsZero() || time.Now().Before(prior.retryAfter))
+			awaitingUpdate := !prior.observed && (prior.retryAfter.IsZero() || time.Now().Before(prior.retryAfter))
 			if prior.inFlight || awaitingUpdate {
 				return nil, fmt.Errorf("%w: %s is awaiting an update", ErrServiceUnavailable, serviceID)
 			}
@@ -85,7 +85,7 @@ func (r *Remote) Trigger(ctx context.Context, generation uint64, serviceID strin
 		if r.serviceAttempts == nil {
 			r.serviceAttempts = make(map[string]*remoteServiceAttempt)
 		}
-		attempt.revision, attempt.inFlight = state.ServicesRevision, true
+		attempt.inFlight = true
 		r.serviceAttempts[serviceID] = attempt
 		return map[string]string{"service": serviceID}, nil
 	})

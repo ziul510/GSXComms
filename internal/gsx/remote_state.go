@@ -69,6 +69,13 @@ type RemoteService struct {
 	Detail       RemoteServiceDetail    `json:"detail"`
 }
 
+// Equal compares service values across independently decoded state updates
+func (service RemoteService) Equal(other RemoteService) bool {
+	a, b := service.Progress, other.Progress
+	service.Progress, other.Progress = nil, nil
+	return service == other && (a == nil && b == nil || a != nil && b != nil && *a == *b)
+}
+
 // RemoteServiceDetail retains the GPU signal without depending on other service data
 type RemoteServiceDetail struct {
 	Connected RemoteGPUConnection `json:"connected,omitempty"`

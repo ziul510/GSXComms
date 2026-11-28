@@ -273,6 +273,38 @@ func TestRemoteOrderedStateAndCorrelatedCommands(t *testing.T) {
 	}
 }
 
+func TestRemoteRepeatGuardWaitsForTheRequestedService(t *testing.T) {
+	port, accept := fakeCouatl(t)
+	remote := newRemote(func() int { return port }, time.Second)
+	runRemoteTest(t, remote)
+	conn := accept()
+	remoteTestWrite(t, conn, fakeRemoteHello)
+	remoteTestRead(t, conn, "")
+	remoteTestWrite(t, conn, `{"v":1,"type":"result","ok":true}`,
+		`{"v":1,"type":"snapshot","services":[{"id":"GPU","state":"available","canTrigger":true},{"id":"Catering","state":"requested"}]}`)
+	state := remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Ready })
+	trigger := func() error { return remote.Trigger(t.Context(), state.Generation, "GPU") }
+	first := remoteTestCommand(trigger)
+	remoteTestResult(t, conn, remoteTestRead(t, conn, "service.trigger").ID)
+	if err := remoteTestCommandResult(t, first); err != nil {
+		t.Fatal(err)
+	}
+	remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/services","value":[{"id":"GPU","state":"available","canTrigger":true},{"id":"Catering","state":"performing"}]}`)
+	remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Services["Catering"].State == "performing" })
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if err := remote.Trigger(ctx, state.Generation, "GPU"); !errors.Is(err, ErrServiceUnavailable) {
+		t.Fatalf("unrelated progress lifted the repeat guard: %v", err)
+	}
+	remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/services","value":[{"id":"GPU","state":"performing","canTrigger":true,"detail":{"connected":true}}]}`)
+	remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Services["GPU"].State == "performing" })
+	next := remoteTestCommand(trigger)
+	remoteTestResult(t, conn, remoteTestRead(t, conn, "service.trigger").ID)
+	if err := remoteTestCommandResult(t, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteGPUConnectionDetail(t *testing.T) {
 	port, accept := fakeCouatl(t)
 	remote := newRemote(func() int { return port }, time.Second)

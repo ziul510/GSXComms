@@ -265,7 +265,7 @@ func (s *state) promptView(page gsx.RemoteSnapshot) gui.View {
 	pending := s.promptSent == p.Token
 	submit := func() { s.answerPrompt(page, false) }
 	rows = append(rows, formInput(gui.InputCfg{
-		ID: fmt.Sprintf("gsx-prompt-%d", p.Token), Text: s.promptText, Label: title, MaxLength: p.MaxLength,
+		ID: promptInputID(p.Token), Text: s.promptText, Label: title, MaxLength: p.MaxLength,
 		OnTextChanged: func(value string, ctx gui.EventCtx) {
 			if s.live.Generation == page.Generation && s.live.Prompt != nil && s.live.Prompt.Token == p.Token &&
 				(p.MaxLength <= 0 || utf8.RuneCountInString(value) <= p.MaxLength) {
@@ -288,6 +288,9 @@ func (s *state) promptView(page gsx.RemoteSnapshot) gui.View {
 	}))
 	return gui.Column(outlinedCard(card, gui.PadAll(8), 6, rows...))
 }
+
+// Use the same prompt field ID for rendering and the PTT focus check
+func promptInputID(token uint64) string { return fmt.Sprintf("gsx-prompt-%d", token) }
 
 // Keep dismissal checks separate from programmatic closure after success
 type dialogWindow struct {

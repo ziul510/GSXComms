@@ -12,9 +12,27 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ziul510/GSXCommsGo/internal/gsx"
 )
+
+func TestConsoleInputKeepsPrintableExtendedCodeUnit(t *testing.T) {
+	if size := unsafe.Sizeof(consoleInputRecord{}); size != 20 {
+		t.Fatalf("Win32 INPUT_RECORD size = %d, want 20", size)
+	}
+	for _, event := range []consoleInputRecord{
+		{eventType: 1, keyDown: 1, character: 'à'},
+		{eventType: 1, keyDown: 1, character: '\r'},
+	} {
+		if got := event.typedCharacter(); got != rune(event.character) {
+			t.Fatalf("key down returned %q, want %q", got, rune(event.character))
+		}
+	}
+	if got := (consoleInputRecord{eventType: 1, keyDown: 1, virtualKey: 0x26}).typedCharacter(); got != 0 {
+		t.Fatalf("arrow key returned %q", got)
+	}
+}
 
 // Keep IPC tests focused on replies and the commands handed to the remote client.
 type ipcRemote struct {

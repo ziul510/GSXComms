@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ziul510/GSXCommsGo/internal/config"
+	"github.com/ziul510/GSXCommsGo/internal/gsx"
 	"github.com/ziul510/GSXCommsGo/internal/models"
 	"golang.org/x/sys/windows"
 )
@@ -77,6 +78,7 @@ func (s *state) sayMenu(ctx context.Context, generation uint64, prefs config.Val
 		return nil
 	}
 	standalone := onPresetQueued == nil
+	scheduled := false
 	if standalone {
 		select {
 		case s.speaking <- struct{}{}:
@@ -84,19 +86,30 @@ func (s *state) sayMenu(ctx context.Context, generation uint64, prefs config.Val
 			s.async(func() { s.log("SYS", "GSX menu readout is already in progress") })
 			return nil
 		}
+		defer func() {
+			// Once scheduled, the playback queue owns the standalone reservation
+			if !scheduled {
+				<-s.speaking
+			}
+		}()
+	}
+	if picked := s.actions.picked; picked != nil && picked.generation == generation {
+		// An acknowledgment can precede the patch that replaces the selected rows
+		wait, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, err := s.waitState(wait, generation, func(current gsx.RemoteSnapshot) bool {
+			return remotePage(current) != *picked
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("waiting for GSX to replace the selected menu: %w", err)
+		}
 	}
 	page, opened, err := s.menuFor(ctx, generation)
 	if err != nil {
-		if standalone {
-			<-s.speaking
-		}
 		return err
 	}
 	if opened && !manualMenu(page.Menu) {
 		if err := s.closeOwned(ctx, remotePage(page)); err != nil {
-			if standalone {
-				<-s.speaking
-			}
 			return err
 		}
 	}
@@ -111,6 +124,7 @@ func (s *state) sayMenu(ctx context.Context, generation uint64, prefs config.Val
 		}
 	}
 	text := formatReadout(options)
+	scheduled = true
 	s.async(func() {
 		if config.Get[bool](s.cfg, config.MenuReadoutSetting) && s.queueAudio(playback{
 			prefs: prefs, readout: text, readoutEntries: len(options), dry: true, ordered: !standalone,

@@ -78,14 +78,15 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 		}
 		action := words.Route(text, raw, config.Get[[]config.Preset](prefs, "presets"), config.Get[bool](prefs, "enable_menu_matching"))
 		live := s.remote.Snapshot()
-		index, numbered := commands.Number(text)
+		index, bareNumber := commands.Number(text)
+		numbered := bareNumber
 		if !numbered {
 			index, numbered = commands.ExplicitNumber(text)
 		}
 		switch {
-		case action.Kind == "ambiguous":
+		case action.Kind == "ambiguous" && !(overlay && bareNumber):
 			fail(errors.New("Multiple commands detected"))
-		case live.Menu.IsFuelQuantity() && action.Kind != "preset" && action.Kind != "greeting":
+		case live.Menu.IsFuelQuantity() && (overlay && bareNumber || action.Kind != "preset" && action.Kind != "greeting"):
 			page := live
 			fuelText := raw
 			if numbered {
@@ -99,7 +100,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 				}
 			}
 			if index := live.Menu.FuelChoice(fuelText); index >= 0 {
-				if err := s.pick(ctx, page, index); err != nil {
+				if err := s.pick(ctx, page, index, prefs); err != nil {
 					fail(err)
 				} else {
 					log("GSX", fmt.Sprintf("Fuel option %d accepted", index+1))
@@ -107,8 +108,8 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 			} else {
 				fail(errNoMenuMatch)
 			}
-		case numbered && overlay && action.Kind != "preset":
-			if err := s.pick(ctx, displayed, index); err != nil {
+		case numbered && overlay && (bareNumber || action.Kind != "preset"):
+			if err := s.pick(ctx, displayed, index, prefs); err != nil {
 				fail(err)
 			} else {
 				log("GSX", fmt.Sprintf("Menu item %d accepted", index+1))
@@ -133,7 +134,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 				fail(err)
 				return
 			}
-			if err := s.pick(ctx, page, index); err != nil {
+			if err := s.pick(ctx, page, index, prefs); err != nil {
 				fail(err)
 			} else if !answer {
 				log("GSX", fmt.Sprintf("Menu item %d accepted", index+1))
@@ -147,7 +148,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 					return
 				}
 				if index := matchMenuRow(live.Menu, text, true); index >= 0 {
-					if err := s.pick(ctx, live, index); err != nil {
+					if err := s.pick(ctx, live, index, prefs); err != nil {
 						fail(err)
 					}
 					return
@@ -157,7 +158,8 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 		case action.Kind == "preset":
 			s.runPreset(ctx, generation, prefs, action)
 		case action.Kind == "service":
-			if err := s.runService(ctx, generation, prefs, action.Services[0], nil); err != nil {
+			id := action.Services[0]
+			if err := s.runService(ctx, generation, prefs, id, nil, words.Keywords(id)...); err != nil {
 				fail(err)
 			}
 		case action.Kind == "menu":
@@ -167,7 +169,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 				}
 				return
 			}
-			before, err := s.pickMenuLabel(ctx, generation, text, true)
+			before, err := s.pickMenuLabel(ctx, generation, prefs, text, true)
 			if err != nil {
 				fail(err)
 			} else if err := s.waitAfterAction(ctx, before, "", prefs, false); err != nil {
@@ -231,7 +233,7 @@ func resolveService(live gsx.RemoteSnapshot, label string) (gsx.RemoteService, b
 }
 
 // Send a service request only when the matching live entry can trigger
-func (s *state) runService(ctx context.Context, generation uint64, prefs config.Values, label string, seen map[string]bool) error {
+func (s *state) runService(ctx context.Context, generation uint64, prefs config.Values, label string, seen map[string]bool, keywords ...string) error {
 	if err := s.transmissionGate(); err != nil {
 		return err
 	}
@@ -241,6 +243,10 @@ func (s *state) runService(ctx context.Context, generation uint64, prefs config.
 	}
 	if live.Prompt != nil || live.Menu.IsFuelQuantity() || operatorTitle.MatchString(live.Menu.Title) && live.Menu.Visible {
 		if seen == nil {
+			// Resolve the pending operator without starting the newly requested service
+			if picked, err := s.pickOperator(ctx, live, prefs); picked || err != nil {
+				return err
+			}
 			return errFollowup
 		}
 		// Pause before any trigger that could replace the current question
@@ -255,10 +261,13 @@ func (s *state) runService(ctx context.Context, generation uint64, prefs config.
 	name, custom := strings.CutPrefix(label, config.CustomServicePrefix)
 	service, found := resolveService(live, strings.TrimSpace(name))
 	if !found {
-		if !custom || isNamedService(name) {
+		if isNamedService(name) || !custom && len(keywords) == 0 {
 			return fmt.Errorf("GSX service %q is unavailable", label)
 		}
-		before, err := s.pickMenuLabel(ctx, generation, strings.TrimSpace(name), false)
+		if !custom {
+			name, keywords = keywords[0], keywords[1:]
+		}
+		before, err := s.pickMenuLabel(ctx, generation, prefs, strings.TrimSpace(name), false, keywords...)
 		if err != nil {
 			return err
 		}
@@ -273,6 +282,7 @@ func (s *state) runService(ctx context.Context, generation uint64, prefs config.
 	commandCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	err := s.remote.Trigger(commandCtx, generation, service.ID)
 	cancel()
+	s.muteAfterSelection(prefs, err)
 	if err != nil {
 		return err
 	}
@@ -366,10 +376,15 @@ func matchMenuRow(menu gsx.RemoteMenu, text string, fuzzy bool) int {
 	var options []string
 	for _, entry := range menu.Entries {
 		label := strings.Join(commands.Tokens(entry.Text), " ")
+		// Generic phrases can search the submenu without selecting its navigation row
+		if strings.Contains(label, "additional services") && !strings.Contains(words, "additional") {
+			continue
+		}
 		if label == words {
 			exact, exactCount = entry.Index, exactCount+1
 		}
-		if strings.Contains(label, words) {
+		// A partial phrase must match whole words to avoid "back" matching pushback
+		if strings.Contains(" "+label+" ", " "+words+" ") {
 			partial, partialCount = entry.Index, partialCount+1
 		}
 		if !entry.Disabled {
@@ -394,7 +409,7 @@ func matchMenuRow(menu gsx.RemoteMenu, text string, fuzzy bool) int {
 }
 
 // Match a visible label, with one guarded navigation into Additional Services
-func (s *state) pickMenuLabel(ctx context.Context, generation uint64, text string, fuzzy bool) (gsx.RemoteSnapshot, error) {
+func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs config.Values, text string, fuzzy bool, aliases ...string) (gsx.RemoteSnapshot, error) {
 	page, opened, err := s.menuFor(ctx, generation)
 	if err != nil {
 		return page, err
@@ -402,14 +417,26 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, text strin
 	if page.Prompt != nil {
 		return page, errFollowup
 	}
-	index := matchMenuRow(page.Menu, text, fuzzy)
+	// Vocabulary overrides can list several labels for the same menu-only command
+	match := func(menu gsx.RemoteMenu) int {
+		index := matchMenuRow(menu, text, fuzzy)
+		for _, alias := range aliases {
+			if index >= 0 {
+				break
+			}
+			index = matchMenuRow(menu, alias, false)
+		}
+		return index
+	}
+	index := match(page.Menu)
+	navigated := false
 	if index < 0 && !manualMenu(page.Menu) {
 		next := matchMenuRow(page.Menu, "additional services", false)
 		if next >= 0 {
 			if err := s.transmissionGate(); err != nil {
 				return page, err
 			}
-			if err := s.pick(ctx, page, next); err != nil {
+			if err := s.pick(ctx, page, next, nil); err != nil {
 				return page, err
 			}
 			previous := page.Menu
@@ -424,12 +451,26 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, text strin
 			if page.Prompt != nil {
 				return page, errFollowup
 			}
-			index = matchMenuRow(page.Menu, text, fuzzy)
-			opened = false
+			index = match(page.Menu)
+			navigated = true
 		}
 	}
 	if index < 0 {
-		if opened && !manualMenu(page.Menu) {
+		// Undo our submenu navigation without replacing a pilot question
+		if navigated && !opened && !manualMenu(page.Menu) {
+			for _, entry := range page.Menu.Entries {
+				if !entry.Disabled && strings.Join(commands.Tokens(entry.Text), " ") == "back" {
+					if err := s.transmissionGate(); err != nil {
+						return page, err
+					}
+					if err := s.pick(ctx, page, entry.Index, nil); err != nil {
+						return page, err
+					}
+					return page, errNoMenuMatch
+				}
+			}
+		}
+		if (opened || navigated) && !manualMenu(page.Menu) {
 			if err := s.closeOwned(ctx, remotePage(page)); err != nil {
 				return page, err
 			}
@@ -439,7 +480,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, text strin
 	if err := s.transmissionGate(); err != nil {
 		return page, err
 	}
-	if err := s.pick(ctx, page, index); err != nil {
+	if err := s.pick(ctx, page, index, prefs); err != nil {
 		return page, err
 	}
 	s.async(func() { s.log("GSX", fmt.Sprintf("Menu item %d accepted", index+1)) })
@@ -475,11 +516,24 @@ func newQuestion(before, current gsx.RemoteSnapshot) bool {
 	return true
 }
 
-// The transport clones progress pointers to protect its internal cache
-func sameService(a, b gsx.RemoteService) bool {
-	ap, bp := a.Progress, b.Progress
-	a.Progress, b.Progress = nil, nil
-	return a == b && (ap == nil && bp == nil || ap != nil && bp != nil && *ap == *bp)
+// Recheck the transmission policy and remember only picks that reached Couatl
+func (s *state) pickOperator(ctx context.Context, page gsx.RemoteSnapshot, prefs config.Values) (bool, error) {
+	if !config.Get[bool](prefs, "auto_select_operator") || page.Prompt != nil || s.sameOperatorAttempt(page) {
+		return false, nil
+	}
+	index := autoOperatorIndex(page.Menu)
+	if index < 0 {
+		return false, nil
+	}
+	// The pilot's transmission state can change while Couatl opens the prompt
+	if err := s.transmissionGate(); err != nil {
+		return false, err
+	}
+	err := s.pick(ctx, page, index, prefs)
+	if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
+		s.actions.operator = &operatorAttempt{page.Generation, page.Menu}
+	}
+	return true, err
 }
 
 // Observe the response and pause a preset while GSX needs a manual answer
@@ -508,24 +562,24 @@ func (s *state) waitAfterAction(ctx context.Context, before gsx.RemoteSnapshot, 
 		service := current.Services[serviceID]
 		sameOperator := s.sameOperatorAttempt(current)
 		if pickedOperator && sameOperator {
-			// Wait for the automatic selection to advance this page
-			question = false
-		} else if auto && !sameOperator && current.Prompt == nil && question {
-			if i := autoOperatorIndex(current.Menu); i >= 0 {
-				s.actions.operator = &operatorAttempt{current.Generation, current.Menu}
-				if err := s.pick(ctx, current, i); err != nil {
-					return err
-				}
+			// Suppress only the already-answered operator menu
+			question = current.Prompt != nil
+		} else if auto && !sameOperator && question {
+			picked, err := s.pickOperator(ctx, current, prefs)
+			if err != nil {
+				return err
+			}
+			if picked {
 				pickedOperator = true
 				limit.Reset(5 * time.Second)
 				continue
 			}
 		}
-		waiting := question || service.Waiting && (service.StateRaw >= 4 && service.StateRaw <= 7)
-		if waiting && !preset {
+		// A service can wait for another preset step without asking for pilot input
+		if question && !preset {
 			return nil
 		}
-		if waiting {
+		if question {
 			s.presetWaiting.Store(true)
 			quietUntil = time.Time{}
 			if !promptShown {
@@ -555,7 +609,7 @@ func (s *state) waitAfterAction(ctx context.Context, before gsx.RemoteSnapshot, 
 			continue
 		}
 		confirmed := !sameMenuContent(before.Menu, current.Menu) || before.Prompt != nil ||
-			(serviceID != "" && current.ServicesRevision != before.ServicesRevision && !sameService(service, before.Services[serviceID]))
+			(serviceID != "" && current.ServicesRevision != before.ServicesRevision && !service.Equal(before.Services[serviceID]))
 		if pickedOperator && sameOperator || current.Menu.Visible && len(current.Menu.Entries) == 0 {
 			confirmed = false
 			quietUntil = time.Time{}
