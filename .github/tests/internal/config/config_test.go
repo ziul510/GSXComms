@@ -14,7 +14,7 @@ import (
 
 func TestPortableSettingsNormalizeSavedValues(t *testing.T) {
 	// Include an unknown setting and an old preset to exercise migration and preservation
-	legacy := []byte(`{"speech_provider":"retired","use_gsx_choice":true,"legacy_accent_dir":"previous-install","show_topmost":false,"topmost_active":true,"custom":{"preserve":true},"presets":[{"name":" Ramp   In ","codeword":" Hi  Ramp ","services":["gpu","JETWAY","gpu","skip"]}]}`)
+	legacy := []byte(`{"speech_provider":"retired","use_gsx_choice":true,"gsx_hotfix_completed":true,"legacy_accent_dir":"previous-install","show_topmost":false,"topmost_active":true,"custom":{"preserve":true},"presets":[{"name":" Ramp   In ","codeword":" Hi  Ramp ","services":["gpu","JETWAY","gpu","skip"]}]}`)
 	settings := t.TempDir()
 	if err := os.WriteFile(filepath.Join(settings, SettingsFile), legacy, 0600); err != nil {
 		t.Fatal(err)
@@ -23,7 +23,7 @@ func TestPortableSettingsNormalizeSavedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Get[string](v, "speech_provider") != "orukeet" || v["use_gsx_choice"] != nil || v["legacy_accent_dir"] != nil || !Get[map[string]bool](v, "custom")["preserve"] {
+	if Get[string](v, "speech_provider") != "orukeet" || v["use_gsx_choice"] != nil || v["gsx_hotfix_completed"] != nil || v["legacy_accent_dir"] != nil || !Get[map[string]bool](v, "custom")["preserve"] {
 		t.Fatalf("incorrect migrated values")
 	}
 	if _, ok := v["show_topmost"]; ok || !Get[bool](v, "topmost_active") {

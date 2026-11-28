@@ -3,6 +3,7 @@ Go,github.com/alecthomas/assert/v2,v2.11.0,MIT,6c4d41af4ae6d2509db1349d66b7bde06
 Go,github.com/alecthomas/chroma/v2,v2.27.0,MIT,0e4d7020384571b1bb5578defee4484f918858749511dd03005d2651f818edaf
 Go,github.com/alecthomas/repr,v0.5.2,MIT,95785f68b44a6f49a4b567955bca503daa2e832d5367b53c4114cc7b7cd8db85
 Go,github.com/boombuler/barcode,v1.0.1,MIT,5cbc9d0ca8feb55c8dff8cf4e75dfadb312ef0b9109cac052e2dddd42adb9fb1
+Go,github.com/coder/websocket,v1.8.15,ISC,d002ee868fba4cdaa51d2bf4a63c26d8f93bdc626e61c3619e8721a71df6277e
 Go,github.com/dlclark/regexp2/v2,v2.13.2,MIT,ea375a1b438ac693f61d13fcc07bada43e26b6167e67c01015c69c1955e0af38
 Go,github.com/ebitengine/oto/v3,v3.5.1,Apache-2.0,9717f191ee48efb7453c4cfdd1c7f7ba3756dc1ffc05bfe912875fee73f505a5
 Go,github.com/ebitengine/purego,v0.11.3,Apache-2.0,9717f191ee48efb7453c4cfdd1c7f7ba3756dc1ffc05bfe912875fee73f505a5

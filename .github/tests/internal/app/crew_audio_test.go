@@ -7,11 +7,14 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"github.com/ziul510/GSXCommsGo/internal/config"
+	"github.com/ziul510/GSXCommsGo/internal/gsx"
 )
 
 // A slow watchdog must never stall menu work or delay playback beyond its budget
@@ -72,25 +75,158 @@ func TestSafeWatchdogDiagnostic(t *testing.T) {
 	}
 }
 
-func TestCrewServiceTransitions(t *testing.T) {
-	for _, test := range []struct {
-		label            string
-		was, next, known bool
-	}{
-		{"Operate stairs", false, true, true},
-		{"Operate stairs", true, false, true},
-		{"Disconnect GPU", true, false, true},
-		{"Request jetway", false, true, true},
-		{"Jetway unavailable", true, true, false},
-		{"Operating stairs", false, false, false},
-		{"Undock jetway", true, false, true},
-		{"Request to disconnect GPU", true, false, true},
-		{"Open stairs", false, true, true},
-		{"Service completed", true, false, true},
-	} {
-		// Check whether the label was understood as well as whether the service state changed.
-		if next, known := serviceConnected(test.was, test.label); next != test.next || known != test.known {
-			t.Errorf("%q from %v = %v, %v", test.label, test.was, next, known)
+// Build a complete service update like the transport publishes
+func crewServiceUpdate(generation uint64, baseline bool, services ...gsx.RemoteService) gsx.RemoteUpdate {
+	snapshot := gsx.RemoteSnapshot{Generation: generation, Connected: true, Ready: true}
+	if services != nil {
+		snapshot.Services = make(map[string]gsx.RemoteService, len(services))
+		for _, service := range services {
+			snapshot.Services[service.ID] = service
+		}
+	}
+	return gsx.RemoteUpdate{Snapshot: snapshot, ServicesChanged: true, Baseline: baseline}
+}
+
+func TestCrewReportsObservedServicePhases(t *testing.T) {
+	s := &state{ctx: t.Context(), cfg: config.Defaults()}
+	service := gsx.RemoteService{ID: "Boarding", State: "available"}
+	s.observeServices(crewServiceUpdate(1, true, service))
+	if len(s.lines) != 0 || len(s.audioQueue) != 0 {
+		t.Fatal("connection baseline produced service feedback")
+	}
+
+	// A reply or menu update alone cannot establish a service transition
+	service.State = "requested"
+	unrelated := crewServiceUpdate(1, false, service)
+	unrelated.ServicesChanged = false
+	s.observeServices(unrelated)
+	if len(s.lines) != 0 || len(s.audioQueue) != 0 {
+		t.Fatal("an update without changed services produced service feedback")
+	}
+
+	// A native action is observed with no accepted command in the app
+	s.observeServices(crewServiceUpdate(1, false, service))
+	service.Waiting, service.StatusText = true, "Waiting for\njetway"
+	s.observeServices(crewServiceUpdate(1, false, service))
+	service.State, service.Waiting, service.StatusText = "performing", false, ""
+	service.Progress = &gsx.RemoteServiceProgress{Current: 5, Total: 100, Unit: "pax"}
+	s.observeServices(crewServiceUpdate(1, false, service))
+
+	// Progress and repeated delivery keep the current phase without replaying it
+	service.ProgressText = "10 of 100 passengers"
+	s.observeServices(crewServiceUpdate(1, false, service))
+	s.observeServices(crewServiceUpdate(1, false, service))
+	if got := serviceStatus(service); got != "Boarding performing · 10 of 100 passengers" {
+		t.Fatalf("progress status = %q", got)
+	}
+	service.State, service.Progress, service.ProgressText = "completing", nil, ""
+	s.observeServices(crewServiceUpdate(1, false, service))
+	service.State = "completed"
+	s.observeServices(crewServiceUpdate(1, false, service))
+	want := []string{
+		"[GSX]: Boarding requested", "[GSX]: Boarding waiting · Waiting for jetway",
+		"[GSX]: Boarding performing · 5 / 100 pax", "[GSX]: Boarding completing", "[GSX]: Boarding completed",
+	}
+	if !slices.Equal(s.lines, want) || len(s.audioQueue) != len(want) {
+		t.Fatalf("lines = %q, queued cues = %d", s.lines, len(s.audioQueue))
+	}
+	for i, entry := range s.audioQueue {
+		if i == 2 {
+			if entry.cue != "boarding" {
+				t.Fatalf("performing cue = %q", entry.cue)
+			}
+		} else if entry.cue != "" || len(entry.pcm) != serviceToneRate/5 {
+			t.Fatalf("phase %d needs a neutral cue, got %q with %d PCM bytes", i, entry.cue, len(entry.pcm))
+		}
+	}
+}
+
+func TestCrewReconnectRetiresGSXAudio(t *testing.T) {
+	s := &state{ctx: t.Context(), cfg: config.Defaults(), speaking: make(chan struct{}, 1)}
+	service := gsx.RemoteService{ID: "GPU", State: "available"}
+	first := crewServiceUpdate(1, true, service)
+	s.observeServices(first)
+	service.State = "performing"
+	s.observeServices(crewServiceUpdate(1, false, service))
+	s.cue(s.cfg, "greeting", false)
+	s.speaking <- struct{}{}
+	readout := playback{readout: "old readout", readoutStandalone: true, gsxGeneration: &first.Snapshot.Generation}
+	if !s.queueAudio(readout, false) {
+		t.Fatal("current generation readout was rejected")
+	}
+	playing, stop := context.WithCancel(t.Context())
+	defer stop()
+	s.audioServiceCancel = stop
+
+	retired := gsx.RemoteUpdate{Snapshot: gsx.RemoteSnapshot{Generation: 2, Restarting: true}, Baseline: true, ServicesChanged: true}
+	s.observeServices(retired)
+	if playing.Err() != context.Canceled || len(s.speaking) != 0 {
+		t.Fatal("retirement left GSX playback or the standalone reader active")
+	}
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != "greeting" {
+		t.Fatal("retirement did not preserve only local playback")
+	}
+	if s.queueAudio(readout, false) {
+		t.Fatal("retirement accepted a delayed readout")
+	}
+
+	// A connection can send its first actual service list after the initial snapshot
+	s.observeServices(crewServiceUpdate(3, true))
+	s.observeServices(crewServiceUpdate(3, true, service))
+	s.observeServices(crewServiceUpdate(3, false, service))
+	if len(s.lines) != 1 || len(s.audioQueue) != 1 || s.queueAudio(readout, false) {
+		t.Fatal("new baseline replayed an observed phase or accepted a stale readout")
+	}
+	service.State = "completed"
+	s.observeServices(crewServiceUpdate(3, false, service))
+	if len(s.lines) != 2 || !strings.Contains(s.lines[1], "GPU completed") || len(s.audioQueue) != 2 {
+		t.Fatal("subsequent completion in the new connection was suppressed")
+	}
+}
+
+type crewRemote struct {
+	couatlCommands
+	snapshot gsx.RemoteSnapshot
+}
+
+// Let tests advance the live connection before the queued window update arrives
+func (remote *crewRemote) Snapshot() gsx.RemoteSnapshot { return remote.snapshot }
+
+func TestCrewRejectsRetiredSnapshotBeforeWindowCatchesUp(t *testing.T) {
+	service := gsx.RemoteService{ID: "Boarding", State: "available"}
+	first := crewServiceUpdate(1, true, service)
+	remote := &crewRemote{snapshot: first.Snapshot}
+	s := &state{ctx: t.Context(), remote: remote, cfg: config.Defaults()}
+	s.observeServices(first)
+
+	remote.snapshot = gsx.RemoteSnapshot{Generation: 2, Restarting: true}
+	service.State = "requested"
+	s.observeServices(crewServiceUpdate(1, false, service))
+	if len(s.lines) != 0 || len(s.audioQueue) != 0 {
+		t.Fatal("a window update from a retired generation produced feedback")
+	}
+	if s.queueAudio(playback{readout: "old readout", gsxGeneration: &first.Snapshot.Generation}, false) {
+		t.Fatal("the retired readout was queued before the window saw retirement")
+	}
+}
+
+func TestCrewEquipmentStateRemainsUnknown(t *testing.T) {
+	s := &state{ctx: t.Context(), cfg: config.Defaults()}
+	for _, id := range []string{"GPU", "OperateJetways", "OperateStairs"} {
+		service := gsx.RemoteService{ID: id, State: "performing"}
+		s.observeServices(crewServiceUpdate(1, true, service))
+		service.State = "completed"
+		s.observeServices(crewServiceUpdate(1, false, service))
+		if got := serviceStatus(service); !strings.HasSuffix(got, "completed · equipment state unknown") {
+			t.Fatalf("%s equipment status = %q", id, got)
+		}
+	}
+	if len(s.audioQueue) != 3 {
+		t.Fatalf("queued %d equipment cues", len(s.audioQueue))
+	}
+	for _, entry := range s.audioQueue {
+		if entry.cue != "" || len(entry.pcm) == 0 || !entry.dry {
+			t.Fatal("equipment completion did not use the neutral audio cue")
 		}
 	}
 }

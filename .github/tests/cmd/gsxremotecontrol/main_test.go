@@ -9,172 +9,173 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ziul510/GSXCommsGo/internal/gsx"
 )
 
-func TestIPCKeepsPollingBeforeSimulatorStarts(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	in, client := io.Pipe()
-	defer client.Close()
-	var out bytes.Buffer
-	attempts := make(chan struct{}, 5)
-	done := make(chan struct{})
-	session := gsx.New(nil, t.TempDir())
-	go func() {
-		defer close(done)
-		defer in.Close()
-		ipc(ctx, session, in, &out, func(context.Context, *gsx.Session) {
-			select {
-			case attempts <- struct{}{}:
-			default:
-			}
-		})
-	}()
-	// Leave stdin idle to verify the retry timer works without a client request
-	for range 5 {
-		select {
-		case <-attempts:
-		case <-done:
-			t.Fatal("IPC exited while the simulator was disconnected")
-		case <-ctx.Done():
-			t.Fatal("IPC stopped retrying SimConnect")
-		}
-	}
-	// Send commands only after polling has retried without any input.
-	if _, err := io.WriteString(client, "PING\nSHUTDOWN\n"); err != nil {
-		t.Fatal(err)
-	}
-	// Wait for the IPC goroutine before reading the reply buffer
-	<-done
-	var ready, ping, shutdown struct {
-		Status    string
-		Ready     bool
-		Connected bool
-		Shutdown  bool
-	}
-	decoder := json.NewDecoder(&out)
-	for _, response := range []any{&ready, &ping, &shutdown} {
-		if err := decoder.Decode(response); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !ready.Ready || ready.Connected || ping.Status != "ok" || ping.Connected || !shutdown.Shutdown {
-		t.Fatalf("unexpected IPC responses: ready=%+v ping=%+v shutdown=%+v", ready, ping, shutdown)
-	}
+// Keep IPC tests focused on replies and the commands handed to the remote client.
+type ipcRemote struct {
+	state            gsx.RemoteSnapshot
+	changes          chan struct{}
+	open, close      int
+	picks            []int
+	pickErr          error
+	afterPick        func()
+	submits, cancels []uint64
 }
 
-type ipcTestTransport struct{}
+func (r *ipcRemote) Snapshot() gsx.RemoteSnapshot { return r.state }
+func (r *ipcRemote) Changes() <-chan struct{}     { return r.changes }
 
-func (ipcTestTransport) Get(ctx context.Context, _ string) (float64, error) {
-	// A healthy fake needs only to respect the same cancellation as a real status request
-	return 0, ctx.Err()
-}
-func (ipcTestTransport) Set(ctx context.Context, _ string, _ float64) error {
-	// Accept menu writes unless the request was canceled
-	return ctx.Err()
-}
-func (ipcTestTransport) Close() error { return nil } // The healthy fake has no simulator handle to release
-
-type ipcDroppedTransport struct {
-	ipcTestTransport
-	closed bool
-}
-
-func (*ipcDroppedTransport) Get(context.Context, string) (float64, error) {
-	// Force every status read to fail so IPC exercises its reconnect path
-	return 0, errors.New("connection lost")
-}
-
-func (s *ipcDroppedTransport) Close() error {
-	// Record the close so the test can prove IPC released the dead transport
-	s.closed = true
+func (r *ipcRemote) OpenMenu(context.Context, uint64) error {
+	r.open++
+	r.state.Menu.Visible = true
+	r.state.Menu.Revision++
 	return nil
 }
 
-func TestIPCReconnectsAfterEstablishedTransportFails(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
-	in, client := io.Pipe()
-	defer client.Close()
-	// Start with an established connection that fails every health poll
-	failed := &ipcDroppedTransport{}
-	session := gsx.New(failed, t.TempDir())
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	var out bytes.Buffer
-	reconnected, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		defer in.Close()
-		ipc(ctx, session, in, &out, func(_ context.Context, s *gsx.Session) {
-			// Swap in a working fake only after IPC clears the failed transport
-			if !s.Connected() {
-				s.Sim = ipcTestTransport{}
-				close(reconnected)
-			}
-		})
-	}()
-	select {
-	case <-reconnected:
-	case <-done:
-		t.Fatal("IPC exited after losing the established transport")
-	case <-ctx.Done():
-		t.Fatal("IPC did not reconnect")
+func (r *ipcRemote) CloseMenu(context.Context, uint64) error {
+	r.close++
+	r.state.Menu.Visible = false
+	r.state.Menu.Revision++
+	return nil
+}
+
+func (r *ipcRemote) CloseMenuAt(ctx context.Context, generation, revision uint64) error {
+	if r.state.Generation != generation || r.state.Menu.Revision != revision {
+		return gsx.ErrStaleState
 	}
-	if _, err := io.WriteString(client, "PING\nSHUTDOWN\n"); err != nil {
-		t.Fatal(err)
+	return r.CloseMenu(ctx, generation)
+}
+
+func (r *ipcRemote) ToggleMenu(ctx context.Context, generation uint64) error {
+	if r.state.Menu.Visible {
+		return r.CloseMenu(ctx, generation)
 	}
-	<-done
-	var ready, ping map[string]any
-	decoder := json.NewDecoder(&out)
-	for _, msg := range []*map[string]any{&ready, &ping} {
-		if err := decoder.Decode(msg); err != nil {
+	return r.OpenMenu(ctx, generation)
+}
+
+func (r *ipcRemote) Pick(_ context.Context, generation, revision uint64, index int) error {
+	if r.state.Generation != generation || r.state.Menu.Revision != revision {
+		return gsx.ErrStaleState
+	}
+	r.picks = append(r.picks, index)
+	if r.afterPick != nil {
+		r.afterPick()
+	}
+	return r.pickErr
+}
+
+func (r *ipcRemote) SubmitInput(_ context.Context, _, token uint64, _ string) error {
+	r.submits = append(r.submits, token)
+	return nil
+}
+
+func (r *ipcRemote) CancelInput(_ context.Context, _, token uint64) error {
+	r.cancels = append(r.cancels, token)
+	return nil
+}
+
+// Decode every line to detect dropped replies or output outside the IPC format.
+func ipcReplies(t *testing.T, remote *ipcRemote, commands ...string) []map[string]any {
+	t.Helper()
+	var output bytes.Buffer
+	ipc(t.Context(), &menuControl{remote: remote}, strings.NewReader(strings.Join(commands, "\n")), &output)
+	decoder := json.NewDecoder(&output)
+	var replies []map[string]any
+	for {
+		var reply map[string]any
+		err := decoder.Decode(&reply)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
+		replies = append(replies, reply)
 	}
-	if !failed.closed || ready["ready"] != true || ping["status"] != "ok" || ping["connected"] != true {
-		t.Fatalf("transport closed=%v, ready=%v, ping=%v", failed.closed, ready, ping)
+	if len(replies) != len(commands)+1 {
+		t.Fatalf("got %d replies for %d commands, plus ready: %v", len(replies), len(commands), replies)
+	}
+	return replies
+}
+
+func TestIPCRespondsBeforeCouatlConnects(t *testing.T) {
+	replies := ipcReplies(t, &ipcRemote{}, "PING", "GET_MENU", "SHUTDOWN")
+	if replies[0]["ready"] != true || replies[0]["connected"] != false || replies[1]["connected"] != false ||
+		replies[2]["active"] != false || replies[3]["shutdown"] != true {
+		t.Fatalf("unexpected offline replies: %v", replies)
 	}
 }
 
-func TestIPCReportsMenuReadiness(t *testing.T) {
-	for _, tc := range []struct {
-		name, menu string
-		opened     bool
-	}{
-		{"no menu", "", false},
-		{"active menu", "Ramp\nJetway", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			session := gsx.New(ipcTestTransport{}, "")
-			session.ReadMenu = func() gsx.Menu { return gsx.ParseMenu(tc.menu) }
-			session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-			var out bytes.Buffer
-			ipc(t.Context(), session, strings.NewReader("OPEN_MENU\nSHUTDOWN\n"), &out, connect)
+func TestIPCReportsChoicesAndAnswersCurrentPrompt(t *testing.T) {
+	remote := &ipcRemote{state: gsx.RemoteSnapshot{Connected: true, Ready: true, Generation: 3,
+		Menu: gsx.RemoteMenu{Title: "Ramp", Entries: []gsx.RemoteMenuEntry{
+			{Index: 0, Text: "Select parking"}, {Index: 1, Text: "Disabled", Disabled: true},
+		}},
+	}}
+	remote.afterPick = func() {
+		remote.state.Prompt = &gsx.RemotePrompt{Token: 7, Title: "Parking", Description: "Enter gate", Default: "A1", MaxLength: 8}
+		remote.state.Menu.Revision++
+	}
+	replies := ipcReplies(t, remote, "PING", "OPEN_MENU", "GET_MENU", "SELECT:1", "SELECT:0",
+		"SELECT:0", "GET_MENU", "SUBMIT_INPUT:{\"gen\":6,\"text\":\"A12\"}",
+		"SUBMIT_INPUT:{\"gen\":7,\"text\":\"too long!\"}", "SUBMIT_INPUT:{\"gen\":7,\"text\":\"A12\"}",
+		"CANCEL_INPUT:7", "SHUTDOWN")
+	if replies[1]["connected"] != true || replies[2]["menu_opened"] != true ||
+		replies[3]["title"] != "Ramp" || replies[3]["remote_active"] != true ||
+		!reflect.DeepEqual(replies[3]["options"], []any{"Select parking", "Disabled"}) ||
+		!reflect.DeepEqual(replies[3]["disabled"], []any{false, true}) {
+		t.Fatalf("unexpected menu replies: %v", replies[:4])
+	}
+	if replies[4]["success"] != false || replies[5]["success"] != true || replies[6]["success"] != false ||
+		!reflect.DeepEqual(remote.picks, []int{0}) {
+		t.Fatalf("unexpected select replies or picks: %v, %v", replies[4:7], remote.picks)
+	}
+	prompt, ok := replies[7]["prompt"].(map[string]any)
+	if !ok || prompt["gen"] != float64(7) || prompt["default"] != "A1" || prompt["maxLength"] != float64(8) {
+		t.Fatalf("unexpected prompt reply: %v", replies[7])
+	}
+	if replies[8]["success"] != false || replies[9]["success"] != false || replies[10]["success"] != true ||
+		replies[11]["success"] != false || !reflect.DeepEqual(remote.submits, []uint64{7}) || len(remote.cancels) != 0 {
+		t.Fatalf("unexpected input replies: %v, submits %v, cancels %v", replies[8:12], remote.submits, remote.cancels)
+	}
+}
 
-			decoder := json.NewDecoder(&out)
-			// IPC readiness and menu readiness are separate replies
-			var ready struct{ Ready bool }
-			var response struct {
-				// Use a pointer so a missing field fails even when the expected value is false.
-				MenuOpened *bool `json:"menu_opened"`
-			}
-			if err := decoder.Decode(&ready); err != nil || !ready.Ready {
-				t.Fatalf("expected ready response: %v", err)
-			}
-			if err := decoder.Decode(&response); err != nil {
-				t.Fatal(err)
-			}
-			if response.MenuOpened == nil {
-				t.Fatal("menu opened response missing")
-			}
-			if *response.MenuOpened != tc.opened {
-				t.Fatalf("menu opened = %v, want %v", *response.MenuOpened, tc.opened)
-			}
-		})
+func TestCLILeavesMenuChangedByAnotherClientOpen(t *testing.T) {
+	remote := &ipcRemote{state: gsx.RemoteSnapshot{Ready: true, Generation: 1,
+		Menu: gsx.RemoteMenu{Revision: 1, Entries: []gsx.RemoteMenuEntry{{Index: 0, Text: "Old option"}}},
+	}}
+	controller := &menuControl{remote: remote}
+	if !controller.open(t.Context(), false) || !controller.active(remote.state) {
+		t.Fatal("CLI did not acquire its opened menu")
+	}
+	remote.state.Menu.Revision++
+	remote.state.Menu.Entries = []gsx.RemoteMenuEntry{{Index: 0, Text: "Different option"}}
+	if controller.selectRow(t.Context(), remote.state, 0) {
+		t.Fatal("CLI selected a different option than the client received")
+	}
+	controller.releaseIdle()
+	if remote.close != 0 || !remote.state.Menu.Visible {
+		t.Fatal("CLI closed a page changed by another client")
+	}
+	if !controller.close(t.Context()) || remote.close != 1 {
+		t.Fatal("explicit close did not close the live menu")
+	}
+}
+
+func TestCLIRejectsRepeatOfUncertainMenuPick(t *testing.T) {
+	remote := &ipcRemote{pickErr: gsx.ErrOutcomeUnknown, state: gsx.RemoteSnapshot{Ready: true, Generation: 1,
+		Menu: gsx.RemoteMenu{Visible: true, Revision: 1, Entries: []gsx.RemoteMenuEntry{{Index: 0, Text: "Operate"}}},
+	}}
+	controller := &menuControl{remote: remote}
+	if controller.selectRow(t.Context(), remote.state, 0) || controller.selectRow(t.Context(), remote.state, 0) {
+		t.Fatal("CLI reported an uncertain pick as successful")
+	}
+	if !reflect.DeepEqual(remote.picks, []int{0}) {
+		t.Fatalf("CLI replayed an uncertain pick: %v", remote.picks)
 	}
 }

@@ -15,61 +15,197 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/ziul510/GSXCommsGo/internal/gsx"
 	"golang.org/x/sys/windows"
 )
 
+type remoteControl interface {
+	Snapshot() gsx.RemoteSnapshot
+	Changes() <-chan struct{}
+	OpenMenu(context.Context, uint64) error
+	ToggleMenu(context.Context, uint64) error
+	CloseMenu(context.Context, uint64) error
+	CloseMenuAt(context.Context, uint64, uint64) error
+	Pick(context.Context, uint64, uint64, int) error
+	SubmitInput(context.Context, uint64, uint64, string) error
+	CancelInput(context.Context, uint64, uint64) error
+}
+
+type menuRef struct{ generation, revision uint64 }
+type promptRef struct{ generation, token uint64 }
+
+func pageOf(s gsx.RemoteSnapshot) menuRef { return menuRef{s.Generation, s.Menu.Revision} }
+
+type menuControl struct {
+	remote   remoteControl
+	owned    *menuRef
+	shown    *menuRef
+	picked   *menuRef
+	answered promptRef
+}
+
 func main() {
-	// Both front ends close the shared GSX session when interrupted
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	session := gsx.New(nil, gsx.Panel())
-	defer session.Close()
+	remote := gsx.NewRemote()
+	// Keep the connection alive through guarded cleanup on exit
+	remoteCtx, stopRemote := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopRemote()
+	go remote.Run(remoteCtx)
+	menu := &menuControl{remote: remote}
+	defer func() { menu.releaseIdle() }()
 	if len(os.Args) > 1 && os.Args[1] == "--ipc" {
-		ipc(ctx, session, os.Stdin, os.Stdout, connect)
+		ipc(ctx, menu, os.Stdin, os.Stdout)
 		return
 	}
-	console(ctx, session)
+	console(ctx, menu)
 }
 
-// Leave the current transport in place until the health loop closes it
-func connect(ctx context.Context, s *gsx.Session) {
-	if !s.Connected() {
-		s.Sim, _ = gsx.Connect(ctx)
+// Own only the first visible page opened by this client
+func (c *menuControl) open(ctx context.Context, toggle bool) bool {
+	previous := c.remote.Snapshot()
+	if !previous.Ready || (!toggle && previous.Prompt != nil && !previous.Menu.Visible) {
+		return false
 	}
-}
-
-// Both console modes must drop dead transports before connect can try again
-func pollConnection(ctx context.Context, s *gsx.Session, dial func(context.Context, *gsx.Session), failures *int) {
-	if !s.Connected() {
-		dial(ctx, s)
-		*failures = 0
-		return
-	}
-	health, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, _, err := s.Status(health)
-	// A missing speed value can occur while SimConnect is still healthy
-	if err == nil || errors.Is(err, gsx.ErrSpeedUnavailable) {
-		*failures = 0
-		return
+	if toggle {
+		if err := c.remote.ToggleMenu(ctx, previous.Generation); err != nil {
+			return false
+		}
+		if previous.Menu.Visible {
+			c.owned = nil
+			return true
+		}
+	} else if !previous.Menu.Visible {
+		if err := c.remote.OpenMenu(ctx, previous.Generation); err != nil {
+			return false
+		}
 	}
-	*failures = *failures + 1
-	// Drop a disconnected transport immediately so the next poll can reconnect.
-	if errors.Is(err, gsx.ErrDisconnected) || *failures >= 3 {
-		_ = s.Close()
-		*failures = 0
+	for {
+		changed := c.remote.Changes()
+		current := c.remote.Snapshot()
+		if !current.Ready || current.Generation != previous.Generation {
+			return false
+		}
+		if current.Menu.Visible && len(current.Menu.Entries) > 0 {
+			ref := pageOf(current)
+			c.shown = &ref
+			if !previous.Menu.Visible && current.Prompt == nil {
+				c.owned = &ref
+			}
+			return true
+		}
+		if current.Prompt != nil {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-changed:
+		}
 	}
 }
 
-func ipc(ctx context.Context, s *gsx.Session, in io.Reader, out io.Writer, connect func(context.Context, *gsx.Session)) {
-	connect(ctx, s)
+// Drop ownership when another client, a choice, or the engine replaces the page
+func (c *menuControl) active(s gsx.RemoteSnapshot) bool {
+	return c.owned != nil && pageOf(s) == *c.owned && s.Ready && s.Menu.Visible && s.Prompt == nil
+}
+
+func (c *menuControl) releaseIdle() {
+	s := c.remote.Snapshot()
+	if c.active(s) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = c.remote.CloseMenuAt(ctx, s.Generation, s.Menu.Revision)
+	}
+	c.owned = nil
+}
+
+// Close the current menu only for an explicit close command
+func (c *menuControl) close(ctx context.Context) bool {
+	s := c.remote.Snapshot()
+	if !s.Ready {
+		return false
+	}
+	if !s.Menu.Visible {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := c.remote.CloseMenu(ctx, s.Generation)
+	if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
+		c.owned = nil
+	}
+	return err == nil
+}
+
+// Bind SELECT to the most recent page returned to this client
+func (c *menuControl) selectRow(ctx context.Context, current gsx.RemoteSnapshot, index int) bool {
+	ref := pageOf(current)
+	if !current.Ready || !current.Menu.Visible ||
+		(c.shown != nil && *c.shown != ref) || (c.picked != nil && *c.picked == ref) {
+		return false
+	}
+	for _, entry := range current.Menu.Entries {
+		if entry.Index != index || entry.Disabled {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		err := c.remote.Pick(ctx, ref.generation, ref.revision, index)
+		// Retire the selected page if GSX could have processed the choice
+		if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
+			c.shown, c.picked, c.owned = &ref, &ref, nil
+		}
+		return err == nil
+	}
+	return false
+}
+
+type ipcPrompt struct {
+	Gen         uint64 `json:"gen"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Default     string `json:"default"`
+	MaxLength   int    `json:"maxLength"`
+}
+
+// Report disabled slots in the same index order as the existing options array
+func (c *menuControl) menuMessage(s gsx.RemoteSnapshot) map[string]any {
+	if s.Ready && s.Menu.Visible {
+		ref := pageOf(s)
+		c.shown = &ref
+	}
+	title := "GSX Menu"
+	options, disabled := []string{}, []bool{}
+	if s.Menu.Visible {
+		if s.Menu.Title != "" {
+			title = s.Menu.Title
+		}
+		for _, entry := range s.Menu.Entries {
+			options = append(options, entry.Text)
+			disabled = append(disabled, entry.Disabled)
+		}
+	}
+	var prompt *ipcPrompt
+	if p := s.Prompt; p != nil {
+		prompt = &ipcPrompt{p.Token, p.Title, p.Description, p.Default, p.MaxLength}
+	}
+	return map[string]any{"status": "ok", "title": title, "options": options, "disabled": disabled, "prompt": prompt, "active": s.Menu.Visible, "remote_active": c.active(s)}
+}
+
+func ipc(ctx context.Context, c *menuControl, in io.Reader, out io.Writer) {
 	send := json.NewEncoder(out)
 	msg := func(p map[string]any) { _ = send.Encode(p) }
-	// Send ready so clients can ping even while SimConnect is offline
-	msg(map[string]any{"status": "ok", "ready": true, "connected": s.Connected()})
-	// Read stdin separately so idle clients can't block simulator polling
+	msg(map[string]any{"status": "ok", "ready": true, "connected": c.remote.Snapshot().Connected})
+	// Read stdin separately so idle clients cannot block cleanup
+	inputCtx, stopInput := context.WithCancel(ctx)
+	defer stopInput()
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
@@ -77,7 +213,7 @@ func ipc(ctx context.Context, s *gsx.Session, in io.Reader, out io.Writer, conne
 		for r.Scan() {
 			select {
 			case lines <- strings.TrimSpace(r.Text()):
-			case <-ctx.Done():
+			case <-inputCtx.Done():
 				return
 			}
 		}
@@ -85,62 +221,93 @@ func ipc(ctx context.Context, s *gsx.Session, in io.Reader, out io.Writer, conne
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	last := time.Now()
-	healthFailures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Release GSX if the IPC client stops sending requests
-			if s.RemoteActive() && time.Since(last) >= 10*time.Second {
-				_ = s.Release(ctx)
+			if c.owned != nil && time.Since(last) >= 10*time.Second {
+				c.releaseIdle()
 			}
-			pollConnection(ctx, s, connect, &healthFailures)
 		case line, ok := <-lines:
-			// An IPC client closing stdin ends the session even without a shutdown command.
 			if !ok {
 				return
 			}
-			// Count input as activity even if a blank line skips the command switch
-			last = time.Now()
+			s := c.remote.Snapshot()
 			switch {
 			case line == "":
-				continue
 			case line == "PING":
-				msg(map[string]any{"status": "ok", "connected": s.Connected()})
-			// Report success only after choices arrive in the panel file
+				msg(map[string]any{"status": "ok", "connected": s.Connected})
 			case line == "OPEN_MENU":
-				_, err := s.OpenMenuPage(ctx)
-				msg(map[string]any{"status": "ok", "menu_opened": err == nil})
+				msg(map[string]any{"status": "ok", "menu_opened": c.open(ctx, false)})
 			case line == "CLOSE_MENU":
-				msg(map[string]any{"status": "ok", "menu_closed": s.Release(ctx) == nil})
+				msg(map[string]any{"status": "ok", "menu_closed": c.close(ctx)})
 			case line == "GET_MENU":
-				menu := s.ReadMenu()
-				msg(map[string]any{"status": "ok", "title": menu.Title, "options": menu.Options, "active": menu.Active, "remote_active": s.RemoteActive()})
-			// IPC uses the original GSX slot index
+				msg(c.menuMessage(s))
 			case strings.HasPrefix(line, "SELECT:"):
 				n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "SELECT:")))
 				if err != nil {
 					msg(map[string]any{"status": "error", "message": "Invalid SELECT command: " + line})
-					continue
+					break
 				}
-				msg(map[string]any{"status": "ok", "selected": n, "success": s.Choose(ctx, n) == nil})
+				msg(map[string]any{"status": "ok", "selected": n, "success": c.selectRow(ctx, s, n)})
+			case strings.HasPrefix(line, "SUBMIT_INPUT:"):
+				var answer struct {
+					Gen  uint64  `json:"gen"`
+					Text *string `json:"text"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "SUBMIT_INPUT:")), &answer); err != nil || answer.Gen == 0 || answer.Text == nil {
+					msg(map[string]any{"status": "error", "message": "Invalid SUBMIT_INPUT command"})
+					break
+				}
+				success := c.answer(ctx, s, answer.Gen, answer.Text)
+				msg(map[string]any{"status": "ok", "submitted": success, "success": success})
+			case strings.HasPrefix(line, "CANCEL_INPUT:"):
+				gen, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "CANCEL_INPUT:")), 10, 64)
+				if err != nil || gen == 0 {
+					msg(map[string]any{"status": "error", "message": "Invalid CANCEL_INPUT command"})
+					break
+				}
+				success := c.answer(ctx, s, gen, nil)
+				msg(map[string]any{"status": "ok", "canceled": success, "success": success})
 			case line == "SHUTDOWN":
 				msg(map[string]any{"status": "ok", "shutdown": true})
 				return
 			default:
 				msg(map[string]any{"status": "error", "message": "Unknown command: " + line})
 			}
-			// Start the idle timer again after commands that can take several seconds
 			last = time.Now()
 		}
 	}
 }
 
-func console(ctx context.Context, s *gsx.Session) {
+// Validate the exact prompt token and the documented text length
+func (c *menuControl) answer(ctx context.Context, s gsx.RemoteSnapshot, token uint64, value *string) bool {
+	ref := promptRef{s.Generation, token}
+	if !s.Ready || s.Prompt == nil || s.Prompt.Token != token || c.answered == ref {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var err error
+	switch {
+	case value == nil:
+		err = c.remote.CancelInput(ctx, s.Generation, token)
+	case s.Prompt.MaxLength > 0 && utf8.RuneCountInString(*value) > s.Prompt.MaxLength:
+		return false
+	default:
+		err = c.remote.SubmitInput(ctx, s.Generation, token, *value)
+	}
+	if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
+		c.answered = ref
+	}
+	return err == nil
+}
+
+func console(ctx context.Context, c *menuControl) {
 	// Read single keystrokes so the menu stays interactive without Enter
 	crt := windows.NewLazySystemDLL("msvcrt.dll")
-	hit, read := crt.NewProc("_kbhit"), crt.NewProc("_getch")
+	hit, read := crt.NewProc("_kbhit"), crt.NewProc("_getwch")
 	if hit.Find() != nil || read.Find() != nil {
 		return
 	}
@@ -148,51 +315,100 @@ func console(ctx context.Context, s *gsx.Session) {
 	t := time.NewTicker(100 * time.Millisecond)
 	defer t.Stop()
 	var frame string
-	var last, nextPoll time.Time
-	healthFailures := 0
+	var last time.Time
+	var prompt gsx.RemoteSnapshot
+	var input []rune
+	var highSurrogate rune
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		// Check the connection once a second while polling keys more frequently.
-		if time.Now().After(nextPoll) {
-			pollConnection(ctx, s, connect, &healthFailures)
-			nextPoll = time.Now().Add(time.Second)
-		}
 		for key, _, _ := hit.Call(); key != 0; key, _, _ = hit.Call() {
 			k, _, _ := read.Call()
 			last = time.Now()
+			// Consume the second code unit of an extended key
+			if k == 0 || k == 224 {
+				_, _, _ = read.Call()
+				continue
+			}
+			if p := prompt.Prompt; p != nil {
+				if c.answered == (promptRef{prompt.Generation, p.Token}) {
+					continue
+				}
+				switch k {
+				case 27:
+					c.answer(ctx, c.remote.Snapshot(), p.Token, nil)
+				case '\r':
+					text := string(input)
+					c.answer(ctx, c.remote.Snapshot(), p.Token, &text)
+				case '\b':
+					if len(input) > 0 {
+						input = input[:len(input)-1]
+					}
+				default:
+					r := rune(k)
+					if r >= 0xd800 && r <= 0xdbff {
+						highSurrogate = r
+						continue
+					}
+					if highSurrogate != 0 {
+						r = utf16.DecodeRune(highSurrogate, r)
+						highSurrogate = 0
+					}
+					if r != unicode.ReplacementChar && unicode.IsPrint(r) && (p.MaxLength <= 0 || len(input) < p.MaxLength) {
+						input = append(input, r)
+					}
+				}
+				continue
+			}
 			switch {
 			case k == 27 || k == 'q' || k == 'Q':
 				return
-			// The CRT sends a prefix byte for extended keys Consume its second byte too
-			case k == 0 || k == 224:
-				_, _, _ = read.Call()
 			case k == 'm' || k == 'M':
-				_ = s.Toggle(ctx)
+				c.open(ctx, true)
 			case k == '0':
-				_ = s.Release(ctx)
-			// Subtract one to convert console keys to GSX slots
+				c.close(ctx)
 			case k >= '1' && k <= '9':
-				_ = s.Choose(ctx, int(k-'1'))
+				c.selectRow(ctx, c.remote.Snapshot(), int(k-'1'))
 			}
 		}
-		next := ""
-		// Use ownership to clear stale rows after an idle release or disconnect
-		if s.RemoteActive() && time.Since(last) >= 5*time.Second {
-			_ = s.Release(ctx)
+		if c.owned != nil && time.Since(last) >= 5*time.Second {
+			c.releaseIdle()
 		}
-		if s.RemoteActive() {
-			var b strings.Builder
-			for i, op := range s.ReadMenu().Options {
-				fmt.Fprintf(&b, "%d. %s\n", i+1, op)
+		s := c.remote.Snapshot()
+		if s.Prompt == nil {
+			input, highSurrogate = nil, 0
+		} else if prompt.Prompt == nil || prompt.Generation != s.Generation || prompt.Prompt.Token != s.Prompt.Token {
+			input, highSurrogate = []rune(s.Prompt.Default), 0
+		}
+		prompt = s
+		var b strings.Builder
+		if s.Menu.Visible {
+			ref := pageOf(s)
+			c.shown = &ref
+			for _, entry := range s.Menu.Entries {
+				fmt.Fprintf(&b, "%d. %s", entry.Index+1, entry.Text)
+				if entry.Disabled {
+					b.WriteString(" (disabled)")
+				}
+				b.WriteByte('\n')
 			}
-			next = b.String()
+		}
+		if p := s.Prompt; p != nil {
+			fmt.Fprintln(&b, p.Title)
+			if p.Description != "" {
+				fmt.Fprintln(&b, p.Description)
+			}
+			if c.answered == (promptRef{s.Generation, p.Token}) {
+				fmt.Fprintln(&b, "Waiting for GSX")
+			} else {
+				fmt.Fprintf(&b, "> %s\nEnter to submit, Esc to cancel\n", string(input))
+			}
 		}
 		// Avoid clearing the console and repainting an identical menu every tick
-		if next != frame {
+		if next := b.String(); next != frame {
 			fmt.Print("\x1b[2J\x1b[H", next)
 			frame = next
 		}

@@ -5,7 +5,10 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -14,16 +17,19 @@ import (
 
 	"github.com/ziul510/GSXCommsGo/internal/config"
 	"github.com/ziul510/GSXCommsGo/internal/geo"
+	"github.com/ziul510/GSXCommsGo/internal/gsx"
 )
 
 type playback struct {
 	prefs             config.Values
 	pcm               []byte
 	rate              int
-	cue, option       string
+	cue               string
 	voice, crewAccent string
 	readout           string
 	readoutEntries    int
+	readoutStandalone bool
+	gsxGeneration     *uint64
 	location          *geo.Position
 	priority, ordered bool
 	dry               bool
@@ -34,27 +40,31 @@ func (s *state) randomizeVoice() {
 	s.log("SYS", "Crew voice selected: "+s.crewVoice)
 }
 
-func (s *state) cue(prefs config.Values, name, option string, interrupt bool) {
-	s.enqueueCue(prefs, name, option, interrupt, false)
-}
-
-func (s *state) enqueueCue(prefs config.Values, name, option string, priority, stateChange bool) {
+func (s *state) cue(prefs config.Values, name string, interrupt bool) {
 	prefs = prefs.Copy()
 	// Use the latest saved accent settings even if the command started before the save
 	for _, key := range []string{"force_accent", "fallback_accent", "installed_packs"} {
 		prefs[key] = s.cfg[key]
 	}
 	s.queueAudio(playback{
-		prefs: prefs, cue: strings.ToLower(name), option: option, voice: s.crewVoice, location: s.location.Load(), ordered: stateChange,
-	}, priority)
+		prefs: prefs, cue: strings.ToLower(name), voice: s.crewVoice, location: s.location.Load(),
+	}, interrupt)
 }
 
 func (p playback) protected() bool { return p.priority || p.ordered }
 
 func (s *state) queueAudio(request playback, interrupt bool) bool {
+	if !s.audioGenerationCurrent(request.gsxGeneration) {
+		return false
+	}
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	if s.ctx.Err() != nil {
+		return false
+	}
+	// A delayed menu readout can reach the queue after its connection closed
+	if generation := request.gsxGeneration; generation != nil &&
+		(!s.serviceCrew.ready || *generation != s.serviceCrew.generation) {
 		return false
 	}
 	request.priority = interrupt
@@ -62,7 +72,13 @@ func (s *state) queueAudio(request playback, interrupt bool) bool {
 		if s.audioCancel != nil {
 			s.audioCancel()
 		}
-		s.audioQueue = slices.DeleteFunc(s.audioQueue, func(p playback) bool { return !p.protected() })
+		s.audioQueue = slices.DeleteFunc(s.audioQueue, func(p playback) bool {
+			if p.protected() {
+				return false
+			}
+			s.finishPlayback(p)
+			return true
+		})
 		i := 0
 		for i < len(s.audioQueue) && s.audioQueue[i].priority {
 			i++
@@ -104,12 +120,20 @@ func (s *state) playbackLoop() {
 		if !next.protected() {
 			s.audioCancel = cancel
 		}
+		// Retirement must also stop GSX audio protected from ordinary interrupts
+		if next.gsxGeneration != nil {
+			s.audioServiceCancel = cancel
+		}
 		s.audioMu.Unlock()
 
-		if next.cue != "" {
+		if next.cue != "" && ctx.Err() == nil && s.audioGenerationCurrent(next.gsxGeneration) {
 			next.pcm, next.rate, next.crewAccent = s.regionalCue(next)
+			// A lifecycle cue can still play with no matching accent recording
+			if len(next.pcm) == 0 && next.gsxGeneration != nil {
+				next.cue, next.pcm, next.rate, next.dry = "", serviceTone(), serviceToneRate, true
+			}
 		}
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && s.audioGenerationCurrent(next.gsxGeneration) {
 			if next.cue != "" && len(next.pcm) == 0 {
 				// Suppress repeated warnings for the same missing cue.
 				if missing != next.cue {
@@ -126,69 +150,180 @@ func (s *state) playbackLoop() {
 		cancel()
 		s.audioMu.Lock()
 		s.audioCancel = nil
+		s.audioServiceCancel = nil
+		s.finishPlayback(next)
 		s.audioMu.Unlock()
 	}
 }
 
-var statefulServices = []string{"GPU", "JETWAY", "STAIRS"}
-
-func (s *state) resetServices() {
-	s.servicesMu.Lock()
-	defer s.servicesMu.Unlock()
-	clear(s.services)
-}
-
-// Service state is inferred from successful selections, just as in the legacy app
-func (s *state) acknowledge(prefs config.Values, service, selected string, voice bool) {
-	if slices.Contains(statefulServices, service) {
-		s.servicesMu.Lock()
-		defer s.servicesMu.Unlock()
-		was := s.services[service]
-		now, known := serviceConnected(was, selected)
-		// Skip the cue if the label cannot tell us that the service changed state.
-		if !known || now == was {
-			return
-		}
-		s.services[service] = now
-		action := "disconnect"
-		if now {
-			action = "connect"
-		}
-		s.async(func() {
-			s.log("GSX", fmt.Sprintf("%s %sing", service, action))
-			if voice {
-				s.enqueueCue(prefs, service, action, false, true)
-			}
-		})
-	} else if voice && service != "" {
-		s.async(func() { s.cue(prefs, service, "", false) })
+// Release the standalone reader slot when its playback ends or is discarded
+func (s *state) finishPlayback(request playback) {
+	if request.readoutStandalone {
+		<-s.speaking
 	}
 }
 
-// Match the legacy transition order for GPU, jetway, and stairs
-var serviceTransitions = []struct {
-	words  []string
-	target string
-}{
-	{[]string{"disconnect", "remove", "retract", "undock", "completed", "stop", "close", "release", "dismiss", "free"}, "disconnect"},
-	{[]string{"operate"}, "toggle"},
-	{[]string{"request", "connect", "call", "open"}, "connect"},
+type serviceCrew struct {
+	services   map[string]gsx.RemoteService // UI thread only
+	generation uint64                       // audioMu
+	ready      bool                         // audioMu
 }
 
-func serviceConnected(was bool, selected string) (connected, known bool) {
-	selected = strings.Join(strings.FieldsFunc(strings.ToLower(selected), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	}), " ")
-	// Check disconnect terms before connect terms because the labels can contain both.
-	for _, transition := range serviceTransitions {
-		for _, word := range transition.words {
-			if strings.Contains(selected, word) {
-				return transition.target == "connect" || transition.target == "toggle" && !was, true
+// Check the socket state even if the window is still processing older updates
+func (s *state) audioGenerationCurrent(generation *uint64) bool {
+	if generation == nil || s.remote == nil {
+		return true
+	}
+	current := s.remote.Snapshot()
+	return current.Generation == *generation && current.Connected && current.Ready && !current.Restarting
+}
+
+// Retire queued and playing audio tied to a previous GSX connection
+func (s *state) setAudioGeneration(generation uint64, ready bool) bool {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	crew := &s.serviceCrew
+	// A queued window update cannot reactivate a connection retired by the worker
+	if generation < crew.generation || generation == crew.generation && ready == crew.ready {
+		return false
+	}
+	crew.generation, crew.ready = generation, ready
+	if s.audioServiceCancel != nil {
+		s.audioServiceCancel()
+	}
+	s.audioQueue = slices.DeleteFunc(s.audioQueue, func(request playback) bool {
+		if request.gsxGeneration == nil {
+			return false
+		}
+		s.finishPlayback(request)
+		return true
+	})
+	return true
+}
+
+// Compare ordered service updates on the window thread, including native actions
+func (s *state) observeServices(update gsx.RemoteUpdate) {
+	snapshot := update.Snapshot
+	ready := snapshot.Connected && snapshot.Ready && !snapshot.Restarting
+	if ready && !s.audioGenerationCurrent(&snapshot.Generation) {
+		return
+	}
+	generationChanged := s.setAudioGeneration(snapshot.Generation, ready)
+	previous := s.serviceCrew.services
+	if !ready {
+		s.serviceCrew.services = nil
+		return
+	}
+	// Establish a silent baseline if the service array was previously absent
+	if generationChanged || update.Baseline || previous == nil {
+		s.serviceCrew.services = snapshot.Services
+		return
+	}
+	if !update.ServicesChanged {
+		return
+	}
+	s.serviceCrew.services = snapshot.Services
+	// A single patch can describe several transitions without a wire order
+	for _, id := range slices.Sorted(maps.Keys(snapshot.Services)) {
+		service := snapshot.Services[id]
+		before := previous[id]
+		phase := servicePhase(service)
+		switch phase {
+		case "requested", "waiting", "performing", "completing", "completed":
+		default:
+			continue
+		}
+		if phase == servicePhase(before) {
+			continue
+		}
+		s.log("GSX", serviceStatus(service))
+		// The recordings describe work starting, so don't repeat them on resume
+		cue := ""
+		if phase == "performing" && before.State != "performing" {
+			serviceID := strings.ToLower(service.ID)
+			switch serviceID {
+			case "boarding", "deboarding", "catering", "cleaning":
+				cue = serviceID
 			}
 		}
+		request := playback{
+			prefs: s.cfg.Copy(), cue: cue, voice: s.crewVoice, location: s.location.Load(),
+			gsxGeneration: &snapshot.Generation, ordered: true,
+		}
+		if cue == "" {
+			request.pcm, request.rate, request.dry = serviceTone(), serviceToneRate, true
+		}
+		s.queueAudio(request, false)
 	}
-	return was, false
 }
+
+// Waiting takes precedence over the underlying operation phase
+func servicePhase(service gsx.RemoteService) string {
+	if service.Waiting {
+		return "waiting"
+	}
+	switch service.State {
+	case "available", "unavailable", "bypassed", "requested", "performing", "completing", "completed":
+		return service.State
+	default:
+		return "unknown"
+	}
+}
+
+// Equipment operation IDs do not expose physical state in Remote API v2
+func equipmentService(id string) bool {
+	switch strings.ToLower(id) {
+	case "gpu", "operatejetways", "operatestairs":
+		return true
+	default:
+		return false
+	}
+}
+
+// Format the observed phase and any progress Couatl supplies for a service
+func serviceStatus(service gsx.RemoteService) string {
+	name := strings.TrimSpace(service.DisplayName)
+	if name == "" {
+		name = service.ID
+	}
+	parts := []string{name + " " + servicePhase(service)}
+	progress := strings.Join(strings.Fields(service.ProgressText), " ")
+	// Some services supply structured progress without a display string
+	if progress == "" && service.Progress != nil {
+		progress = fmt.Sprintf("%g / %g", service.Progress.Current, service.Progress.Total)
+		if unit := strings.TrimSpace(service.Progress.Unit); unit != "" {
+			progress += " " + unit
+		}
+	}
+	if progress != "" {
+		parts = append(parts, progress)
+	}
+	status := strings.Join(strings.Fields(service.StatusText), " ")
+	if status != "" && !strings.EqualFold(status, progress) {
+		parts = append(parts, status)
+	}
+	if equipmentService(service.ID) {
+		parts = append(parts, "equipment state unknown")
+	}
+	return strings.Join(parts, " · ")
+}
+
+const serviceToneRate = 16000
+
+// Generate a 100 ms mono cue with no implication about physical equipment state
+var serviceTone = sync.OnceValue(func() []byte {
+	const samples = serviceToneRate / 10
+	const frequency = 660
+	pcm := make([]byte, samples*2)
+	for i := range samples {
+		// The envelope fades at both ends so the cue starts and ends quietly
+		pos := float64(i)
+		envelope := math.Sin(math.Pi * pos / (samples - 1))
+		sample := int16(4400 * envelope * math.Sin(2*math.Pi*frequency*pos/serviceToneRate))
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(sample))
+	}
+	return pcm
+})
 
 type crewMute struct {
 	sync.Mutex

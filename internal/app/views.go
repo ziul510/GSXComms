@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/ziul510/GSXCommsGo/internal/config"
+	"github.com/ziul510/GSXCommsGo/internal/gsx"
 	"github.com/ziul510/GSXCommsGo/internal/models"
 )
 
@@ -92,12 +94,14 @@ func mainView(w *gui.Window) gui.View {
 	status, statusColor, gsxColor := "Offline", muted, muted
 	switch {
 	case s.busy:
-		status, statusColor, gsxColor = "Syncing", orange, orange
+		status, statusColor = "Syncing", orange
 	case s.connected:
-		status, statusColor, gsxColor = "Online", green, red
-		if s.ready {
-			gsxColor = green
-		}
+		status, statusColor = "Online", green
+	}
+	if s.ready {
+		gsxColor = green
+	} else if s.live.Connected {
+		gsxColor = orange
 	}
 	// Show a placeholder until a valid speed is available Warn visually above the PTT limit
 	speed, speedColor := "-- kts", muted
@@ -161,32 +165,51 @@ func mainView(w *gui.Window) gui.View {
 		Color: terminal, ColorBorder: elevated, Radius: gui.RadiusPx(6), Padding: gui.PadAll(13),
 		Spacing: gui.SpacingPx(3), SizeBorder: gui.BorderPx(1),
 	}
-	// Use the conversation space for the live menu while keeping the surrounding controls in place
-	if s.overlay {
+	// Keep text prompts available even when the menu overlay is hidden
+	if s.overlay || s.live.Prompt != nil {
+		logArea.ID = "gsx-overlay"
 		logArea.ColorBorder, logArea.Padding = accent, gui.PadAll(8)
-		title := s.menu.Title
-		if title == "" {
-			title = "GSX Menu"
+		live := s.live
+		if live.Prompt != nil {
+			logArea.Content = append(logArea.Content, s.promptView(live))
 		}
-		logArea.Content = append(logArea.Content, bold(title, 15, ink))
-		// The overlay can remain open while the next panel file is still empty
-		if len(s.menu.Options) == 0 {
-			logArea.Content = append(logArea.Content, text("No GSX menu available", controlTextSize, muted))
-		}
-		for i, item := range s.menu.Options {
-			// Add one for display and send the original slot to GSX
-			label := fmt.Sprintf("%d. %s", i+1, item)
-			fill, fg := card, ink
-			for _, highlight := range s.highlights {
-				if highlight.index == i && highlight.page.Same(s.menu) && w.Now().Before(highlight.until) {
-					fill, fg = accent, bg
-					break
+		if live.Menu.Visible || s.overlay && live.Prompt == nil {
+			title := live.Menu.Title
+			if title == "" {
+				title = "GSX Menu"
+			}
+			logArea.Content = append(logArea.Content, bold(title, 15, ink))
+			if !live.Menu.Visible || len(live.Menu.Entries) == 0 {
+				logArea.Content = append(logArea.Content, text("No GSX menu available", controlTextSize, muted))
+			}
+			if live.Menu.Visible {
+				for _, entry := range live.Menu.Entries {
+					label := fmt.Sprintf("%d. %s", entry.Index+1, entry.Text)
+					row := buttonConfig(fmt.Sprintf("gsx-option-%d", entry.Index), label, 0, false, entry.Disabled, func() {
+						s.selectMenuRow(live, entry.Index)
+					})
+					row.Sizing, row.Height, row.HAlign = gui.FillFit, 0, gui.Some(gui.HAlignLeft)
+					row.Padding = gui.PadVH(7, 12)
+					color := ink
+					if entry.Disabled {
+						color = disabledInk
+					}
+					row.Content = []gui.View{wrapped(label, controlTextSize, color)}
+					logArea.Content = append(logArea.Content, gui.Button(row))
 				}
 			}
-			logArea.Content = append(logArea.Content, gui.Row(gui.ContainerCfg{
-				Sizing: gui.FillFit, Color: fill, Radius: gui.RadiusPx(4), Padding: gui.PadVH(7, 16),
-				Content: []gui.View{wrapped(label, controlTextSize, fg)},
-			}))
+		}
+		if s.overlay {
+			var ids []string
+			for id, service := range live.Services {
+				if equipmentService(id) || service.Waiting || service.StateRaw >= 4 && service.StateRaw <= 7 {
+					ids = append(ids, id)
+				}
+			}
+			slices.Sort(ids)
+			for _, id := range ids {
+				logArea.Content = append(logArea.Content, wrapped(serviceStatus(live.Services[id]), controlTextSize, muted))
+			}
 		}
 	} else {
 		logArea.Content = []gui.View{gui.Text(gui.TextCfg{ID: "log-content", Text: strings.Join(s.lines, "\n"), Mode: gui.TextModeWrap, TextStyle: gui.TextStyle{Size: 12, Family: "Consolas", Color: terminalInk, LetterSpacing: 0.4}, Focusable: true})}
@@ -206,7 +229,7 @@ func mainView(w *gui.Window) gui.View {
 	if s.overlay {
 		menuLabel = "Hide GSX Menu"
 	}
-	menu := buttonConfig("gsx-menu", menuLabel, 120, false, !s.ready && !s.overlay, s.toggleMenu)
+	menu := buttonConfig("gsx-menu", menuLabel, 120, false, (!s.ready || !s.live.Capabilities.Menu) && !s.overlay, s.toggleMenu)
 	settings := buttonConfig("settings", "Settings", 80, false, false, s.openSettings)
 	for _, control := range []*gui.ButtonCfg{&menu, &settings} {
 		control.Height = 36
@@ -226,6 +249,44 @@ func mainView(w *gui.Window) gui.View {
 			}),
 		},
 	})
+}
+
+// Bind the field and buttons to the current text prompt token
+func (s *state) promptView(page gsx.RemoteSnapshot) gui.View {
+	p := page.Prompt
+	title := p.Title
+	if title == "" {
+		title = "GSX Input"
+	}
+	rows := []gui.View{bold(title, 14, ink)}
+	if p.Description != "" {
+		rows = append(rows, wrapped(p.Description, controlTextSize, muted))
+	}
+	pending := s.promptSent == p.Token
+	submit := func() { s.answerPrompt(page, false) }
+	rows = append(rows, formInput(gui.InputCfg{
+		ID: fmt.Sprintf("gsx-prompt-%d", p.Token), Text: s.promptText, Label: title, MaxLength: p.MaxLength,
+		OnTextChanged: func(value string, ctx gui.EventCtx) {
+			if s.live.Generation == page.Generation && s.live.Prompt != nil && s.live.Prompt.Token == p.Token &&
+				(p.MaxLength <= 0 || utf8.RuneCountInString(value) <= p.MaxLength) {
+				s.promptText = value
+			}
+			ctx.Window.InvalidateLayout()
+		},
+		OnEnter: func(ctx gui.EventCtx) {
+			ctx.Consume()
+			submit()
+			ctx.Window.InvalidateLayout()
+		},
+	}))
+	rows = append(rows, gui.Row(gui.ContainerCfg{
+		Sizing: gui.FillFit, Padding: gui.NoPadding, SizeBorder: gui.NoBorder, Spacing: gui.SpacingPx(8),
+		Content: []gui.View{spacer(),
+			button("gsx-prompt-cancel", "Cancel", 0, false, pending, func() { s.answerPrompt(page, true) }),
+			button("gsx-prompt-submit", "Submit", 0, true, pending || p.MaxLength > 0 && utf8.RuneCountInString(s.promptText) > p.MaxLength, submit),
+		},
+	}))
+	return gui.Column(outlinedCard(card, gui.PadAll(8), 6, rows...))
 }
 
 // Keep dismissal checks separate from programmatic closure after success
@@ -800,39 +861,4 @@ func (s *state) openSettings() {
 		in, out := audioDevices(true), audioDevices(false)
 		s.async(func() { inputs, outputs = in, out; s.host.Broadcast(func(w *gui.Window) { w.InvalidateLayout() }) })
 	}()
-}
-
-func (s *state) showHotfix() {
-	// Avoid duplicate prompts and respect an earlier acknowledgment
-	if s.hotfixOpen || config.Get[bool](s.cfg, "gsx_hotfix_completed") {
-		return
-	}
-	s.hotfixOpen = true
-	var message string
-	var saving bool
-	close := func() { s.hotfixOpen = false }
-	var closeWindow func()
-	closeWindow = s.dialog(gui.WindowCfg{Title: "GSX hotfix required", Width: 470, Height: 250}, func() bool { return saving }, close, func(w *gui.Window) gui.View {
-		body := []gui.View{wrapped("Please select the second option in the GSX menu, apply the hotfixes, and restart GSXComms", 14, ink)}
-		if message != "" {
-			body = append(body, wrapped(message, 12, red))
-		}
-		return page("hotfix-text", []gui.View{bold("GSX hotfix required", 18, ink)}, body, []gui.View{
-			spacer(), button("hotfix-close", "Close", 0, false, saving, closeWindow),
-			button("hotfix-ack", "I applied the hotfix", 0, true, saving, func() {
-				next := s.settingsDraft()
-				next.Put("gsx_hotfix_completed", true)
-				saving = true
-				s.save(next, func(err error) {
-					saving = false
-					if err != nil {
-						message = "Could not save the acknowledgment"
-						w.InvalidateLayout()
-						return
-					}
-					closeWindow()
-				})
-			}),
-		})
-	})
 }
