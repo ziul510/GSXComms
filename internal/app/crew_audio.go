@@ -164,9 +164,34 @@ func (s *state) finishPlayback(request playback) {
 }
 
 type serviceCrew struct {
-	services   map[string]gsx.RemoteService // UI thread only
-	generation uint64                       // audioMu
-	ready      bool                         // audioMu
+	services      map[string]gsx.RemoteService // UI thread only
+	gpuConnection gsx.RemoteGPUConnection      // UI thread only
+	generation    uint64                       // audioMu
+	ready         bool                         // audioMu
+}
+
+const (
+	gpuConnectCue    = "gpu-connect"
+	gpuDisconnectCue = "gpu-disconnect"
+)
+
+// Keep the last known state through sparse updates without guessing a transition
+func (crew *serviceCrew) observeGPU(service gsx.RemoteService) string {
+	connection := service.Detail.Connected
+	if connection == gsx.GPUConnectionUnknown || connection == crew.gpuConnection {
+		return ""
+	}
+	previous := crew.gpuConnection
+	crew.gpuConnection = connection
+	// A first report can confirm a new connection as the service begins
+	if previous == gsx.GPUConnectionUnknown &&
+		(connection != gsx.GPUConnected || service.State != "performing" || crew.services["GPU"].State == "performing") {
+		return ""
+	}
+	if connection == gsx.GPUConnected {
+		return gpuConnectCue
+	}
+	return gpuDisconnectCue
 }
 
 // Check the socket state even if the window is still processing older updates
@@ -212,40 +237,48 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 	previous := s.serviceCrew.services
 	if !ready {
 		s.serviceCrew.services = nil
+		s.serviceCrew.gpuConnection = gsx.GPUConnectionUnknown
 		return
 	}
 	// Establish a silent baseline if the service array was previously absent
 	if generationChanged || update.Baseline || previous == nil {
 		s.serviceCrew.services = snapshot.Services
+		s.serviceCrew.gpuConnection = snapshot.Services["GPU"].Detail.Connected
 		return
 	}
 	if !update.ServicesChanged {
 		return
 	}
+	gpuCue := s.serviceCrew.observeGPU(snapshot.Services["GPU"])
 	s.serviceCrew.services = snapshot.Services
 	// A single patch can describe several transitions without a wire order
 	for _, id := range slices.Sorted(maps.Keys(snapshot.Services)) {
 		service := snapshot.Services[id]
 		before := previous[id]
 		phase := servicePhase(service)
-		switch phase {
-		case "requested", "waiting", "performing", "completing", "completed":
-		default:
-			continue
-		}
-		if phase == servicePhase(before) {
-			continue
-		}
-		s.log("GSX", serviceStatus(service))
-		// The recordings describe work starting, so don't repeat them on resume
 		cue := ""
-		if phase == "performing" && before.State != "performing" {
-			serviceID := strings.ToLower(service.ID)
-			switch serviceID {
-			case "boarding", "deboarding", "catering", "cleaning":
-				cue = serviceID
+		// GPU attachment can change while the service stays in the same phase
+		if id == "GPU" && gpuCue != "" {
+			cue = gpuCue
+		} else {
+			switch phase {
+			case "requested", "waiting", "performing", "completing", "completed":
+			default:
+				continue
+			}
+			if phase == servicePhase(before) {
+				continue
+			}
+			// The recordings describe work starting, so don't repeat them on resume
+			if phase == "performing" && before.State != "performing" {
+				serviceID := strings.ToLower(service.ID)
+				switch serviceID {
+				case "boarding", "deboarding", "catering", "cleaning":
+					cue = serviceID
+				}
 			}
 		}
+		s.log("GSX", serviceStatus(service))
 		request := playback{
 			prefs: s.cfg.Copy(), cue: cue, voice: s.crewVoice, location: s.location.Load(),
 			gsxGeneration: &snapshot.Generation, ordered: true,
@@ -270,7 +303,7 @@ func servicePhase(service gsx.RemoteService) string {
 	}
 }
 
-// Equipment operation IDs do not expose physical state in Remote API v2
+// Identify services whose physical equipment state matters in the status display
 func equipmentService(id string) bool {
 	switch strings.ToLower(id) {
 	case "gpu", "operatejetways", "operatestairs":
@@ -302,7 +335,13 @@ func serviceStatus(service gsx.RemoteService) string {
 	if status != "" && !strings.EqualFold(status, progress) {
 		parts = append(parts, status)
 	}
-	if equipmentService(service.ID) {
+	if service.ID == "GPU" && service.Detail.Connected != gsx.GPUConnectionUnknown {
+		reported := string(service.Detail.Connected)
+		// The live status can already print the reported state with billing details
+		if !strings.HasPrefix(strings.ToLower(status)+" ", reported+" ") {
+			parts = append(parts, reported)
+		}
+	} else if equipmentService(service.ID) {
 		parts = append(parts, "equipment state unknown")
 	}
 	return strings.Join(parts, " · ")

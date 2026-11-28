@@ -270,6 +270,39 @@ func TestRemoteOrderedStateAndCorrelatedCommands(t *testing.T) {
 	}
 }
 
+func TestRemoteGPUConnectionDetail(t *testing.T) {
+	port, accept := fakeCouatl(t)
+	remote := newRemote(func() int { return port }, time.Second)
+	runRemoteTest(t, remote)
+	conn := accept()
+	remoteTestWrite(t, conn, fakeRemoteHello)
+	remoteTestRead(t, conn, "")
+	remoteTestWrite(t, conn,
+		`{"v":1,"type":"result","ok":true}`,
+		`{"v":1,"type":"snapshot","services":[{"id":"GPU","state":"performing","detail":{"connected":true}}]}`,
+	)
+	state := remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Ready })
+	if got := state.Services["GPU"].Detail.Connected; got != GPUConnected {
+		t.Fatalf("initial GPU connection = %q", got)
+	}
+	for _, test := range []struct {
+		detail string
+		want   RemoteGPUConnection
+	}{
+		{`,"detail":{"connected":false}`, GPUDisconnected},
+		{`,"detail":{"connected":"false"}`, GPUConnectionUnknown},
+		{`,"detail":{"connected":null}`, GPUConnectionUnknown},
+		{"", GPUConnectionUnknown},
+	} {
+		revision := state.ServicesRevision
+		remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/services","value":[{"id":"GPU","state":"performing"`+test.detail+`}]}`)
+		state = remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.ServicesRevision > revision })
+		if got := state.Services["GPU"].Detail.Connected; !state.Ready || got != test.want {
+			t.Fatalf("GPU detail %q: ready = %t, connection = %q, want %q", test.detail, state.Ready, got, test.want)
+		}
+	}
+}
+
 func TestRemoteMenuAndPromptTargets(t *testing.T) {
 	port, accept := fakeCouatl(t)
 	remote := newRemote(func() int { return port }, time.Second)

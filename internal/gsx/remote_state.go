@@ -66,6 +66,46 @@ type RemoteService struct {
 	ProgressText string                 `json:"progressText"`
 	StatusText   string                 `json:"statusText"`
 	Progress     *RemoteServiceProgress `json:"progress"`
+	Detail       RemoteServiceDetail    `json:"detail"`
+}
+
+// RemoteServiceDetail retains the GPU signal without depending on other service data
+type RemoteServiceDetail struct {
+	Connected RemoteGPUConnection `json:"connected,omitempty"`
+}
+
+// RemoteGPUConnection distinguishes a reported false from an absent value
+type RemoteGPUConnection string
+
+const (
+	GPUConnectionUnknown RemoteGPUConnection = ""
+	GPUConnected         RemoteGPUConnection = "connected"
+	GPUDisconnected      RemoteGPUConnection = "disconnected"
+)
+
+// Decode only the boolean values verified on the Couatl wire
+func (connection *RemoteGPUConnection) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true":
+		*connection = GPUConnected
+	case "false":
+		*connection = GPUDisconnected
+	default:
+		*connection = GPUConnectionUnknown
+	}
+	return nil
+}
+
+// Encode the same boolean shape used by Couatl
+func (connection RemoteGPUConnection) MarshalJSON() ([]byte, error) {
+	switch connection {
+	case GPUConnected:
+		return []byte("true"), nil
+	case GPUDisconnected:
+		return []byte("false"), nil
+	default:
+		return []byte("null"), nil
+	}
 }
 
 // RemoteServiceProgress is the optional numeric progress reported by Couatl

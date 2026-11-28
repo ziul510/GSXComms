@@ -231,6 +231,58 @@ func TestCrewEquipmentStateRemainsUnknown(t *testing.T) {
 	}
 }
 
+func TestCrewReportsGPUConnectionWithinOneServicePhase(t *testing.T) {
+	s := &state{ctx: t.Context(), cfg: config.Defaults()}
+	gpu := gsx.RemoteService{ID: "GPU", State: "available"}
+	s.observeServices(crewServiceUpdate(1, true, gpu))
+	gpu.State, gpu.Detail.Connected = "performing", gsx.GPUConnected
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+
+	// A pilot can dismiss the GPU without changing the reported service phase
+	gpu.Detail.Connected = gsx.GPUDisconnected
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	gpu.Detail.Connected = gsx.GPUConnectionUnknown
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	gpu.Detail.Connected = gsx.GPUDisconnected
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	if len(s.audioQueue) != 2 || s.audioQueue[0].cue != gpuConnectCue || s.audioQueue[1].cue != gpuDisconnectCue {
+		t.Fatalf("expected one cue per reported transition, got %+v", s.audioQueue)
+	}
+	if got := s.lines; !slices.Equal(got, []string{"[GSX]: GPU performing · connected", "[GSX]: GPU performing · disconnected"}) {
+		t.Fatalf("GPU status log = %q", got)
+	}
+
+	// A reconnect can establish an already attached GPU without replaying its cue
+	gpu.Detail.Connected = gsx.GPUConnected
+	s.observeServices(crewServiceUpdate(2, true, gpu))
+	s.observeServices(crewServiceUpdate(2, false, gpu))
+	if len(s.audioQueue) != 0 || len(s.lines) != 2 {
+		t.Fatal("reconnect replayed GPU feedback")
+	}
+	gpu.Detail.Connected = gsx.GPUDisconnected
+	s.observeServices(crewServiceUpdate(2, false, gpu))
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != gpuDisconnectCue {
+		t.Fatal("did not announce a real GPU transition after reconnecting")
+	}
+}
+
+func TestCrewDoesNotAnnounceFirstReportForActiveGPU(t *testing.T) {
+	s := &state{ctx: t.Context(), cfg: config.Defaults()}
+	gpu := gsx.RemoteService{ID: "GPU", State: "performing"}
+	s.observeServices(crewServiceUpdate(1, true, gpu))
+	gpu.Detail.Connected = gsx.GPUConnected
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	if len(s.audioQueue) != 0 {
+		t.Fatal("first report alone does not establish a transition for an already active GPU")
+	}
+	gpu.Detail.Connected = gsx.GPUDisconnected
+	s.observeServices(crewServiceUpdate(1, false, gpu))
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != gpuDisconnectCue {
+		t.Fatal("the first report should establish the next transition's starting state")
+	}
+}
+
 func TestCrewLoudnessGain(t *testing.T) {
 	for _, test := range []struct {
 		amplitude uint16

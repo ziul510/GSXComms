@@ -245,14 +245,19 @@ func accentSetupView(ctx context.Context, archives, recordings string, prefs con
 }
 
 func (s *state) accentCue(dir, pack, accentName, service, voice string) ([]byte, int) {
-	folder := service
+	folder, recording := service, voice
 	switch service {
 	case "greeting":
 		folder = "goahead"
 	case "error":
 		folder = "recogerror"
+	// The GPU pack names describe the reported attachment transition
+	case gpuConnectCue:
+		folder, recording = "gpu", voice+"connect"
+	case gpuDisconnectCue:
+		folder, recording = "gpu", voice+"disconnect"
 	}
-	clip := strings.ToLower(filepath.Join(accentName, folder, voice+"11.ai.mp3"))
+	clip := strings.ToLower(filepath.Join(accentName, folder, recording+"11.ai.mp3"))
 	// Try the current pack layout before looking in older extraction locations.
 	for _, relative := range []string{pack, "Extracted", ""} {
 		if pcm, rate := s.loadClip(filepath.Join(dir, relative, clip)); len(pcm) > 0 {

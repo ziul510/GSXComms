@@ -16,7 +16,7 @@ GSXComms and the `gsxremotecontrol` CLI require a GSX Pro build with Couatl Remo
 - **Transmission blocked.** Check the separate SimConnect connection and ground-speed display. GSXComms uses simulator telemetry for the transmission speed check and local crew accent selection.
 - **Service or menu choice unavailable.** Read the current GSX menu or wait for the service to become available. If the pilot changes the in-sim menu, choose again from the updated page. Follow-up questions can appear in either interface.
 - **Connection lost during a request.** Check the service status or the in-sim menu once GSX reconnects before requesting the action again. A request can take effect even if the connection closes before GSX acknowledges it.
-- **Neutral equipment audio.** GSX reports service progress for GPU, jetways, and stairs. GSXComms uses neutral cues when Couatl does not report verified physical equipment state.
+- **Equipment audio.** GSXComms uses Couatl's reported GPU connection state for connect and disconnect cues. Equipment with unknown physical state uses neutral cues.
 
 The source build includes `build/gsxremotecontrol.exe`. Press **M** to toggle the current menu, **1** through **9** to select, **0** to close, or **Q** to quit. Start with `--ipc` for the line-based interface. `GET_MENU` reports the current options, disabled flags, and text prompt. `SELECT:<index>` uses a zero-based index. For a text prompt, send `SUBMIT_INPUT:{"gen":7,"text":"Gate A12"}` or `CANCEL_INPUT:7` with the generation returned by `GET_MENU`.
 
