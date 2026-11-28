@@ -5,11 +5,8 @@ package app
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -37,11 +34,18 @@ type playback struct {
 }
 
 func (s *state) randomizeVoice() {
+	// A fresh crew starts without estimates from the previous crew
+	clear(s.serviceCrew.estimates)
 	s.crewVoice = []string{"female", "male"}[rand.IntN(2)]
 	s.log("SYS", "Crew voice selected: "+s.crewVoice)
 }
 
 func (s *state) cue(prefs config.Values, name string, interrupt bool) {
+	s.queueCue(prefs, name, interrupt, nil)
+}
+
+// Use the same regional recordings for local and connection-bound replies
+func (s *state) queueCue(prefs config.Values, name string, interrupt bool, generation *uint64) {
 	prefs = prefs.Copy()
 	// Use the latest saved accent settings even if the command started before the save
 	for _, key := range []string{"force_accent", "fallback_accent", "installed_packs"} {
@@ -49,6 +53,7 @@ func (s *state) cue(prefs config.Values, name string, interrupt bool) {
 	}
 	s.queueAudio(playback{
 		prefs: prefs, cue: strings.ToLower(name), voice: s.crewVoice, location: s.location.Load(),
+		gsxGeneration: generation, ordered: generation != nil,
 	}, interrupt)
 }
 
@@ -129,10 +134,6 @@ func (s *state) playbackLoop() {
 
 		if next.cue != "" && ctx.Err() == nil && s.audioGenerationCurrent(next.gsxGeneration) {
 			next.pcm, next.rate, next.crewAccent = s.regionalCue(next)
-			// A lifecycle cue can still play with no matching accent recording
-			if len(next.pcm) == 0 && next.gsxGeneration != nil {
-				next.cue, next.pcm, next.rate, next.dry = "", serviceTone(), serviceToneRate, true
-			}
 		}
 		if ctx.Err() == nil && s.audioGenerationCurrent(next.gsxGeneration) {
 			if next.cue != "" && len(next.pcm) == 0 {
@@ -167,6 +168,8 @@ func (s *state) finishPlayback(request playback) {
 type serviceCrew struct {
 	services      map[string]gsx.RemoteService // UI thread only
 	gpuConnection gsx.RemoteGPUConnection      // UI thread only
+	gpuEstimated  bool                         // UI thread only, during this connection
+	estimates     map[string]bool              // UI thread only, until crew refresh
 	generation    uint64                       // audioMu
 	ready         bool                         // audioMu
 }
@@ -175,6 +178,57 @@ const (
 	gpuConnectCue    = "gpu-connect"
 	gpuDisconnectCue = "gpu-disconnect"
 )
+
+// Match the regional pack names to the IDs Couatl uses for the same services
+func serviceRecording(id string) string {
+	switch key := serviceKey(id); key {
+	case "departure":
+		return "pushback"
+	case "jetways", "operatejetways":
+		return "jetway"
+	case "operatestairs":
+		return "stairs"
+	case "refuelling":
+		return "refueling"
+	case "deicing":
+		return "deice"
+	default:
+		return key
+	}
+}
+
+// Reply on acceptance, with GPU observations taking priority over estimates
+func (s *state) acknowledgeService(prefs config.Values, before gsx.RemoteSnapshot, id string) {
+	current := s.remote.Snapshot()
+	if current.Generation != before.Generation || !current.Ready {
+		return
+	}
+	cue := serviceRecording(id)
+	crew := &s.serviceCrew
+	switch cue {
+	case "gpu":
+		// A report may already be on the socket while its UI update is pending
+		if crew.gpuConnection != gsx.GPUConnectionUnknown ||
+			before.Services["GPU"].Detail.Connected != gsx.GPUConnectionUnknown ||
+			current.Services["GPU"].Detail.Connected != gsx.GPUConnectionUnknown {
+			return
+		}
+		crew.gpuEstimated = true
+		fallthrough
+	case "jetway", "stairs":
+		if crew.estimates == nil {
+			crew.estimates = make(map[string]bool)
+		}
+		connected := !crew.estimates[cue]
+		crew.estimates[cue] = connected
+		if connected {
+			cue += "-connect"
+		} else {
+			cue += "-disconnect"
+		}
+	}
+	s.queueCue(prefs, cue, false, &before.Generation)
+}
 
 // Keep the last known state through sparse updates without guessing a transition
 func (crew *serviceCrew) observeGPU(service gsx.RemoteService) string {
@@ -186,7 +240,7 @@ func (crew *serviceCrew) observeGPU(service gsx.RemoteService) string {
 	crew.gpuConnection = connection
 	// A first report can confirm a new connection as the service begins
 	if previous == gsx.GPUConnectionUnknown &&
-		(connection != gsx.GPUConnected || service.State != "performing" || crew.services["GPU"].State == "performing") {
+		(crew.gpuEstimated || connection != gsx.GPUConnected || service.State != "performing" || crew.services["GPU"].State == "performing") {
 		return ""
 	}
 	if connection == gsx.GPUConnected {
@@ -239,12 +293,19 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 	if !ready {
 		s.serviceCrew.services = nil
 		s.serviceCrew.gpuConnection = gsx.GPUConnectionUnknown
+		s.serviceCrew.gpuEstimated = false
 		return
 	}
 	// Establish a silent baseline if the service array was previously absent
 	if generationChanged || update.Baseline || previous == nil {
 		s.serviceCrew.services = snapshot.Services
-		s.serviceCrew.gpuConnection = snapshot.Services["GPU"].Detail.Connected
+		connection := snapshot.Services["GPU"].Detail.Connected
+		if generationChanged || connection != gsx.GPUConnectionUnknown {
+			s.serviceCrew.gpuConnection = connection
+		}
+		if generationChanged {
+			s.serviceCrew.gpuEstimated = false
+		}
 		return
 	}
 	if !update.ServicesChanged {
@@ -257,10 +318,9 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 		service := snapshot.Services[id]
 		before := previous[id]
 		phase := servicePhase(service)
-		cue := ""
 		// GPU attachment can change while the service stays in the same phase
 		if id == "GPU" && gpuCue != "" {
-			cue = gpuCue
+			s.queueCue(s.cfg, gpuCue, false, &snapshot.Generation)
 		} else {
 			switch phase {
 			case "requested", "waiting", "performing", "completing", "completed":
@@ -270,24 +330,8 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 			if phase == servicePhase(before) {
 				continue
 			}
-			// The recordings describe work starting, so don't repeat them on resume
-			if phase == "performing" && before.State != "performing" {
-				serviceID := strings.ToLower(service.ID)
-				switch serviceID {
-				case "boarding", "deboarding", "catering", "cleaning":
-					cue = serviceID
-				}
-			}
 		}
 		s.log("GSX", serviceStatus(service))
-		request := playback{
-			prefs: s.cfg.Copy(), cue: cue, voice: s.crewVoice, location: s.location.Load(),
-			gsxGeneration: &snapshot.Generation, ordered: true,
-		}
-		if cue == "" {
-			request.pcm, request.rate, request.dry = serviceTone(), serviceToneRate, true
-		}
-		s.queueAudio(request, false)
 	}
 }
 
@@ -348,23 +392,6 @@ func serviceStatus(service gsx.RemoteService) string {
 	return strings.Join(parts, " · ")
 }
 
-const serviceToneRate = 16000
-
-// Generate a 100 ms mono cue with no implication about physical equipment state
-var serviceTone = sync.OnceValue(func() []byte {
-	const samples = serviceToneRate / 10
-	const frequency = 660
-	pcm := make([]byte, samples*2)
-	for i := range samples {
-		// The envelope fades at both ends so the cue starts and ends quietly
-		pos := float64(i)
-		envelope := math.Sin(math.Pi * pos / (samples - 1))
-		sample := int16(4400 * envelope * math.Sin(2*math.Pi*frequency*pos/serviceToneRate))
-		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(sample))
-	}
-	return pcm
-})
-
 type crewMute struct {
 	sync.Mutex
 	active int
@@ -378,12 +405,14 @@ type muteWindow struct {
 	cancel context.CancelFunc
 }
 
-// Start the mute grace period when Couatl may have acted on a selection
-func (s *state) muteAfterSelection(prefs config.Values, err error) {
-	if prefs != nil && (err == nil || errors.Is(err, gsx.ErrOutcomeUnknown)) {
-		_, release := s.muteCrew(s.ctx, prefs, 20*time.Second)
-		release()
+// Let the watchdog scan before Couatl can announce the selected action
+func (s *state) muteBeforeSelection(ctx context.Context, prefs config.Values) func() {
+	if prefs == nil {
+		return func() {}
 	}
+	ready, release := s.muteCrew(ctx, prefs, 20*time.Second)
+	waitForMute(ctx, ready)
+	return release
 }
 
 // Hold the watchdog through overlapping commands and audio plus the grace period

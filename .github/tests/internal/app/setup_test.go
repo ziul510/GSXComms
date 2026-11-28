@@ -339,10 +339,12 @@ func TestRegionalCueUsesEnabledPacks(t *testing.T) {
 			t.Errorf("%s unexpectedly resolved to a recording", equipment)
 		}
 	}
-	connect, _, _ := s.regionalCue(playback{prefs: prefs, cue: gpuConnectCue, voice: "male"})
-	disconnect, _, _ := s.regionalCue(playback{prefs: prefs, cue: gpuDisconnectCue, voice: "male"})
-	if len(connect) == 0 || len(disconnect) == 0 || bytes.Equal(connect, disconnect) {
-		t.Fatal("expected distinct GPU connect and disconnect recordings from the enabled pack")
+	for _, equipment := range []string{"gpu", "jetway", "stairs"} {
+		connect, _, _ := s.regionalCue(playback{prefs: prefs, cue: equipment + "-connect", voice: "male"})
+		disconnect, _, _ := s.regionalCue(playback{prefs: prefs, cue: equipment + "-disconnect", voice: "male"})
+		if len(connect) == 0 || len(disconnect) == 0 || bytes.Equal(connect, disconnect) {
+			t.Fatalf("expected distinct %s recordings from the enabled pack", equipment)
+		}
 	}
 	prefs.Put("installed_packs", []string{})
 	if pcm, _, name := s.regionalCue(request); len(pcm) != 0 || name != "" {

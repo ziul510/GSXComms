@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
@@ -321,7 +323,8 @@ func TestOperatorSelectionIsSilentAndLeavesFuelQuestion(t *testing.T) {
 	}
 	s.submit("request refueling")
 	runQueued(t, s, s.jobs)
-	if got := f.recorded(); !reflect.DeepEqual(got, []any{"Refueling", 1}) || len(s.audioQueue) != 0 || !f.Snapshot().Menu.IsFuelQuantity() {
+	if got := f.recorded(); !reflect.DeepEqual(got, []any{"Refueling", 1}) ||
+		len(s.audioQueue) != 1 || s.audioQueue[0].cue != "refueling" || !f.Snapshot().Menu.IsFuelQuantity() {
 		t.Fatalf("calls=%v, audio=%v, page=%+v", got, s.audioQueue, f.Snapshot().Menu)
 	}
 }
@@ -670,21 +673,163 @@ func TestHideWhileMenuRowsArePending(t *testing.T) {
 	}
 }
 
-func TestServiceDispatchExtendsMuteWindow(t *testing.T) {
-	s, _ := testCouatlState(t)
-	s.cfg.Put("mute_gsx_audio_during_crew_voice", true)
-	s.crewMute.window = &muteWindow{ready: make(chan struct{}), cancel: func() {}}
-	t.Cleanup(func() {
-		s.crewMute.Lock()
-		defer s.crewMute.Unlock()
-		s.crewMute.stop()
+// Exercise watchdog readiness and stale targets on both dispatch paths
+func TestCouatlSelectionsWaitForMute(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		menu  bool
+		stale bool
+	}{
+		{name: "service"},
+		{name: "menu", menu: true},
+		{name: "stale service", stale: true},
+		{name: "stale menu", menu: true, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := testCouatlState(t)
+				s.cfg.Put("mute_gsx_audio_during_crew_voice", true)
+				s.publishTransmissionPolicy()
+				ready := make(chan struct{})
+				s.crewMute.window = &muteWindow{ready: ready, cancel: func() {}}
+				done := make(chan error, 1)
+				page := f.update(func(live *gsx.RemoteSnapshot) {
+					live.Menu = testPage(1, "Ramp", "Refueling")
+				})
+				go func() {
+					if tc.menu {
+						done <- s.pick(t.Context(), page, 0, s.cfg)
+					} else {
+						done <- s.runService(t.Context(), page.Generation, s.cfg, "refueling", nil)
+					}
+				}()
+				synctest.Wait()
+				if len(f.recorded()) != 0 || s.crewMute.active != 1 {
+					t.Error("command did not wait for the held mute watchdog")
+				}
+				if tc.stale {
+					f.update(func(live *gsx.RemoteSnapshot) {
+						live.Menu.Revision++
+						live.Services["Refueling"] = gsx.RemoteService{ID: "Refueling"}
+					})
+				}
+				close(ready)
+				err := <-done
+				if tc.stale {
+					want := gsx.ErrServiceUnavailable
+					if tc.menu {
+						want = gsx.ErrStaleState
+					}
+					if !errors.Is(err, want) || len(f.recorded()) != 0 {
+						t.Fatalf("stale selection dispatched: calls=%v, err=%v", f.recorded(), err)
+					}
+				} else if err != nil || len(f.recorded()) != 1 || s.crewMute.until.IsZero() {
+					t.Fatalf("selection did not dispatch with mute grace: calls=%v, err=%v", f.recorded(), err)
+				}
+				s.crewMute.Lock()
+				s.crewMute.stop()
+				s.crewMute.Unlock()
+			})
+		})
+	}
+}
+
+// An accepted service row can have a recording even without a live service ID
+func TestMenuOnlyServiceSpeaksOnAcceptance(t *testing.T) {
+	s, f := testCouatlState(t)
+	page := f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(1, "Additional Services", "Request Lavatory Service")
 	})
-	s.submit("request refueling")
-	runQueued(t, s, s.jobs)
-	s.crewMute.Lock()
-	defer s.crewMute.Unlock()
-	if s.crewMute.until.IsZero() {
-		t.Fatal("accepted service command did not extend the Couatl mute window")
+	if err := s.pick(t.Context(), page, 0, s.cfg); err != nil {
+		t.Fatal(err)
+	}
+	s.main.FrameFn()
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != "lavatory" {
+		t.Fatalf("expected one spoken lavatory reply, got %+v", s.audioQueue)
+	}
+}
+
+// Accepted actions advance estimates across reconnect until crew refresh
+func TestEquipmentToggleEstimateAcrossCrewRefreshAndReconnect(t *testing.T) {
+	for _, tc := range []struct{ id, cue string }{
+		{"GPU", "gpu"}, {"OperateJetways", "jetway"}, {"OperateStairs", "stairs"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			s, f := testCouatlState(t)
+			s.publishTransmissionPolicy()
+			f.update(func(live *gsx.RemoteSnapshot) {
+				live.Services[tc.id] = gsx.RemoteService{ID: tc.id, CanTrigger: true, State: "available"}
+			})
+			request := func(want string) {
+				t.Helper()
+				if err := s.runService(t.Context(), f.Snapshot().Generation, s.cfg, tc.id, nil); err != nil {
+					t.Fatal(err)
+				}
+				s.main.FrameFn()
+				if len(s.audioQueue) != 1 || s.audioQueue[0].cue != tc.cue+want {
+					t.Fatalf("wanted one %s%s cue, got %+v", tc.cue, want, s.audioQueue)
+				}
+				s.audioQueue = nil
+			}
+			f.trigger = func(string) error { return gsx.ErrOutcomeUnknown }
+			if err := s.runService(t.Context(), 1, s.cfg, tc.id, nil); !errors.Is(err, gsx.ErrOutcomeUnknown) {
+				t.Fatal(err)
+			}
+			s.main.FrameFn()
+			if len(s.audioQueue) != 0 {
+				t.Fatal("unknown result queued a cue")
+			}
+			f.trigger = func(string) error { return nil }
+			request("-connect")
+			next := f.update(func(live *gsx.RemoteSnapshot) { live.Generation++ })
+			s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: next, Baseline: true, ServicesChanged: true})
+			if len(s.audioQueue) != 0 {
+				t.Fatal("reconnect replayed a cue")
+			}
+			request("-disconnect")
+			request("-connect")
+			s.randomizeVoice()
+			request("-connect")
+		})
+	}
+}
+
+// A newly reported GPU state supersedes the estimate without repeating its cue
+func TestGPUReportSupersedesEstimate(t *testing.T) {
+	s, f := testCouatlState(t)
+	s.publishTransmissionPolicy()
+	gpu := gsx.RemoteService{ID: "GPU", State: "available", CanTrigger: true}
+	report := func() {
+		t.Helper()
+		next := f.update(func(live *gsx.RemoteSnapshot) {
+			live.Services = maps.Clone(live.Services)
+			live.Services[gpu.ID] = gpu
+		})
+		s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: next, ServicesChanged: true})
+	}
+	request := func() {
+		t.Helper()
+		if err := s.runService(t.Context(), 1, s.cfg, gpu.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.main.FrameFn()
+	}
+	f.trigger = func(string) error { return nil }
+	report()
+	request()
+	gpu.State, gpu.Detail.Connected = "performing", gsx.GPUConnected
+	report()
+	gpu.Detail.Connected = gsx.GPUConnectionUnknown
+	report()
+	s.randomizeVoice()
+	request()
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != gpuConnectCue {
+		t.Fatalf("first report or missing detail repeated a GPU cue: %+v", s.audioQueue)
+	}
+	gpu.Detail.Connected = gsx.GPUDisconnected
+	report()
+	if len(s.audioQueue) != 2 || s.audioQueue[1].cue != gpuDisconnectCue {
+		t.Fatalf("verified disconnect was lost after crew refresh: %+v", s.audioQueue)
 	}
 }
 

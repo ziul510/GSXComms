@@ -127,26 +127,39 @@ func TestCrewReportsObservedServicePhases(t *testing.T) {
 		"[GSX]: Boarding requested", "[GSX]: Boarding waiting · Waiting for jetway",
 		"[GSX]: Boarding performing · 5 / 100 pax", "[GSX]: Boarding completing", "[GSX]: Boarding completed",
 	}
-	if !slices.Equal(s.lines, want) || len(s.audioQueue) != len(want) {
+	if !slices.Equal(s.lines, want) || len(s.audioQueue) != 0 {
 		t.Fatalf("lines = %q, queued cues = %d", s.lines, len(s.audioQueue))
 	}
-	for i, entry := range s.audioQueue {
-		if i == 2 {
-			if entry.cue != "boarding" {
-				t.Fatalf("performing cue = %q", entry.cue)
-			}
-		} else if entry.cue != "" || len(entry.pcm) != serviceToneRate/5 {
-			t.Fatalf("phase %d needs a neutral cue, got %q with %d PCM bytes", i, entry.cue, len(entry.pcm))
-		}
-	}
+}
+
+// A missing regional recording must take the silent playback path
+func TestMissingServiceRecordingStaysSilent(t *testing.T) {
+	s, _ := testCouatlState(t)
+	s.cfg.Put("installed_packs", []string{})
+	s.queueCue(s.cfg, "refueling", false, &s.live.Generation)
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.ctx = ctx
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.playbackLoop()
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitDesktopCouatl(t, s, "missing recording diagnostic", func() bool {
+		return slices.Contains(s.lines, "[AUDIO]: No installed crew recording for refueling")
+	})
 }
 
 func TestCrewReconnectRetiresGSXAudio(t *testing.T) {
 	s := &state{ctx: t.Context(), cfg: config.Defaults(), speaking: make(chan struct{}, 1)}
-	service := gsx.RemoteService{ID: "GPU", State: "available"}
+	service := gsx.RemoteService{ID: "GPU", State: "available", Detail: gsx.RemoteServiceDetail{Connected: gsx.GPUDisconnected}}
 	first := crewServiceUpdate(1, true, service)
 	s.observeServices(first)
 	service.State = "performing"
+	service.Detail.Connected = gsx.GPUConnected
 	s.observeServices(crewServiceUpdate(1, false, service))
 	s.cue(s.cfg, "greeting", false)
 	s.speaking <- struct{}{}
@@ -179,7 +192,7 @@ func TestCrewReconnectRetiresGSXAudio(t *testing.T) {
 	}
 	service.State = "completed"
 	s.observeServices(crewServiceUpdate(3, false, service))
-	if len(s.lines) != 2 || !strings.Contains(s.lines[1], "GPU completed") || len(s.audioQueue) != 2 {
+	if len(s.lines) != 2 || !strings.Contains(s.lines[1], "GPU completed") || len(s.audioQueue) != 1 {
 		t.Fatal("subsequent completion in the new connection was suppressed")
 	}
 }
@@ -221,13 +234,8 @@ func TestCrewEquipmentStateRemainsUnknown(t *testing.T) {
 			t.Fatalf("%s equipment status = %q", id, got)
 		}
 	}
-	if len(s.audioQueue) != 3 {
+	if len(s.audioQueue) != 0 {
 		t.Fatalf("queued %d equipment cues", len(s.audioQueue))
-	}
-	for _, entry := range s.audioQueue {
-		if entry.cue != "" || len(entry.pcm) == 0 || !entry.dry {
-			t.Fatal("equipment completion did not use the neutral audio cue")
-		}
 	}
 }
 

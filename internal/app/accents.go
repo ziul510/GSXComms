@@ -251,11 +251,14 @@ func (s *state) accentCue(dir, pack, accentName, service, voice string) ([]byte,
 		folder = "goahead"
 	case "error":
 		folder = "recogerror"
-	// The GPU pack names describe the reported attachment transition
-	case gpuConnectCue:
-		folder, recording = "gpu", voice+"connect"
-	case gpuDisconnectCue:
-		folder, recording = "gpu", voice+"disconnect"
+	case gpuConnectCue, gpuDisconnectCue, "jetway-connect", "jetway-disconnect", "stairs-connect", "stairs-disconnect":
+		// The packs use a shared folder and filenames for each direction
+		var action string
+		folder, action, _ = strings.Cut(service, "-")
+		if folder == "jetway" {
+			folder = "jetways"
+		}
+		recording = voice + action
 	}
 	clip := strings.ToLower(filepath.Join(accentName, folder, recording+"11.ai.mp3"))
 	// Try the current pack layout before looking in older extraction locations.

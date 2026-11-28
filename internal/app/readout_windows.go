@@ -232,7 +232,7 @@ func (s *state) output(ctx context.Context, next playback) error {
 	return playPCMBuffer(ctx, config.Get[string](next.prefs, "output_device_name"), config.Get[string](next.prefs, "output_device_id"), pcm, next.rate, channels, false)
 }
 
-// Give prompt acquisitions time to mute without stalling crew playback
+// Bound the wait for the first watchdog scan before a selection or playback
 func waitForMute(ctx context.Context, ready <-chan struct{}) {
 	if ready == nil {
 		return

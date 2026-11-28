@@ -279,18 +279,43 @@ func (s *state) runService(ctx context.Context, generation uint64, prefs config.
 	if !service.CanTrigger {
 		return fmt.Errorf("GSX service %q cannot be requested now", service.ID)
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	err := s.remote.Trigger(commandCtx, generation, service.ID)
-	cancel()
-	s.muteAfterSelection(prefs, err)
+	live, err := s.triggerService(ctx, generation, prefs, service.ID)
 	if err != nil {
 		return err
 	}
 	if seen != nil {
 		seen[service.ID] = true
 	}
-	s.async(func() { s.log("GSX", fmt.Sprintf("Service %q request accepted", service.ID)) })
+	s.async(func() {
+		s.log("GSX", fmt.Sprintf("Service %q request accepted", service.ID))
+		s.acknowledgeService(prefs, live, service.ID)
+	})
 	return s.waitAfterAction(ctx, live, service.ID, prefs, seen != nil)
+}
+
+// Recheck the trigger after watchdog startup and hold mute through the result
+func (s *state) triggerService(ctx context.Context, generation uint64, prefs config.Values, id string) (gsx.RemoteSnapshot, error) {
+	release := s.muteBeforeSelection(ctx, prefs)
+	defer release()
+	live := s.remote.Snapshot()
+	if err := ctx.Err(); err != nil {
+		return live, err
+	}
+	if !live.Ready || live.Generation != generation {
+		return live, gsx.ErrNotReady
+	}
+	if live.Prompt != nil || manualMenu(live.Menu) {
+		return live, errFollowup
+	}
+	if !live.Services[id].CanTrigger {
+		return live, fmt.Errorf("%w: %s", gsx.ErrServiceUnavailable, id)
+	}
+	if err := s.transmissionGate(); err != nil {
+		return live, err
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return live, s.remote.Trigger(commandCtx, generation, id)
 }
 
 var errPresetDuplicate = errors.New("GSX preset service already requested")
@@ -436,7 +461,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs conf
 			if err := s.transmissionGate(); err != nil {
 				return page, err
 			}
-			if err := s.pick(ctx, page, next, nil); err != nil {
+			if err := s.pick(ctx, page, next, prefs); err != nil {
 				return page, err
 			}
 			previous := page.Menu
@@ -463,7 +488,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs conf
 					if err := s.transmissionGate(); err != nil {
 						return page, err
 					}
-					if err := s.pick(ctx, page, entry.Index, nil); err != nil {
+					if err := s.pick(ctx, page, entry.Index, prefs); err != nil {
 						return page, err
 					}
 					return page, errNoMenuMatch

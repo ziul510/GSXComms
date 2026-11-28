@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -287,19 +288,56 @@ func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, pr
 		if entry.Disabled {
 			return fmt.Errorf("GSX menu item %d is disabled", index+1)
 		}
+		if !currentMenuTarget(s.remote.Snapshot(), ref) {
+			return gsx.ErrStaleState
+		}
+		release := s.muteBeforeSelection(ctx, prefs)
+		defer release()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The displayed page can change while the watchdog starts
+		live := s.remote.Snapshot()
+		if !currentMenuTarget(live, ref) {
+			return gsx.ErrStaleState
+		}
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		err := s.remote.Pick(ctx, ref.generation, ref.revision, index)
-		s.muteAfterSelection(prefs, err)
 		if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
 			s.actions.picked, s.actions.owned = &ref, nil
 		}
 		if errors.Is(err, gsx.ErrOutcomeUnknown) {
 			s.actions.uncertainty++
 		}
+		// Operator, fuel and prompt answers do not request a new service
+		if err == nil && prefs != nil && live.Prompt == nil && !manualMenu(live.Menu) {
+			if id := menuServiceID(live, entry.Text); id != "" {
+				s.async(func() { s.acknowledgeService(prefs, live, id) })
+			}
+		}
 		return err
 	}
 	return fmt.Errorf("GSX menu has no item %d", index+1)
+}
+
+// Verify the wire revision before waiting for mute and again before dispatch
+func currentMenuTarget(live gsx.RemoteSnapshot, ref menuRef) bool {
+	return live.Ready && live.Menu.Visible && remotePage(live) == ref
+}
+
+// Recognize built-in services that Couatl exposes only as menu rows
+func menuServiceID(live gsx.RemoteSnapshot, label string) string {
+	if service, found := resolveService(live, label); found {
+		return service.ID
+	}
+	name := serviceRecording(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(label)), " service"))
+	for _, id := range config.Services {
+		if strings.EqualFold(id, name) {
+			return id
+		}
+	}
+	return ""
 }
 
 // Select the row the pilot clicked, even if the window has since redrawn

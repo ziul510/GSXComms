@@ -181,6 +181,15 @@ func TestDesktopCommandsUseCouatlRemote(t *testing.T) {
 	wait("request accepted", func() bool {
 		return strings.Contains(strings.Join(s.lines, "\n"), "request accepted")
 	})
+	s.audioMu.Lock()
+	var cues []string
+	for _, request := range s.audioQueue {
+		cues = append(cues, request.cue)
+	}
+	s.audioMu.Unlock()
+	if !slices.Equal(cues, []string{"error", "boarding"}) || s.live.Services["Boarding"].State != "available" {
+		t.Fatalf("expected one spoken boarding reply on acceptance, got %q", cues)
+	}
 
 	s.toggleMenu()
 	check("menu.open", "", nil)
@@ -301,7 +310,7 @@ func TestDesktopGPUAudioAcrossCouatlReconnect(t *testing.T) {
 		checkCues(gpuConnectCue)
 	}
 	patch(first, services("performing", detached, "completed", "100%"))
-	checkCues(gpuConnectCue, gpuDisconnectCue, "")
+	checkCues(gpuConnectCue, gpuDisconnectCue)
 	if !strings.Contains(serviceStatus(s.live.Services["Refueling"]), "100%") {
 		t.Fatal("refueling progress was lost in the GPU update")
 	}
