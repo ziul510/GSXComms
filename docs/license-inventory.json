@@ -50,14 +50,14 @@
       ]
     },
     "github.com/go-gui-org/go-glyph": {
-      "version": "v1.29.2",
+      "version": "v1.29.3",
       "license": "MIT",
       "files": [
         "LICENSE"
       ]
     },
     "github.com/go-gui-org/go-gui": {
-      "version": "v0.99.1",
+      "version": "v0.100.0",
       "license": "MIT",
       "files": [
         "LICENSE",

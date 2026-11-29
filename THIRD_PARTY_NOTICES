@@ -731,7 +731,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-========== github.com/go-gui-org/go-glyph v1.29.2 (MIT) ==========
+========== github.com/go-gui-org/go-glyph v1.29.3 (MIT) ==========
 MIT License
 
 Copyright (c) 2026 mike-ward
@@ -754,7 +754,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-========== github.com/go-gui-org/go-gui v0.99.1 (MIT) ==========
+========== github.com/go-gui-org/go-gui v0.100.0 (MIT) ==========
 MIT License
 
 Copyright (c) 2025 Mike Ward
