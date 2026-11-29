@@ -6,7 +6,19 @@ GSXComms is a Windows app for controlling GSX ground services in Microsoft Fligh
 
 1. Download `GSXComms-Windows-x64.zip` from [GitHub Releases](https://github.com/ziul510/GSXComms/releases), extract it to a writable folder, and run `GSXComms.exe`.
 2. In **Accent Setup**, select at least one voice pack and click **Save**. Pick a **Fallback Accent** and click **Continue**. GSXComms uses an installed accent that matches the aircraft's location when available.
-3. Start a flight at an airport and wait for GSXComms to connect, or click **Connect**. Say the service you want to execute or the number of the action in the GSX menu. To type a choice, turn on **Enable keyboard typing** in **Settings**.
+3. On the same PC, enable the Remote Control server in the GSX in-sim panel and start a flight at an airport. Wait for GSXComms to connect, or click **Connect**. Say the service you want to execute or the number of the action in the GSX menu. To type a choice, turn on **Enable keyboard typing** in **Settings**.
+
+## GSX connection and troubleshooting
+
+GSXComms and the `gsxremotecontrol` CLI require a GSX Pro build with Couatl Remote API v2. Both read `remote_server_port` in the `[gsx]` section of `%APPDATA%\Virtuali\CouatlAddons.ini`. The default is `8744`. Set the port in the GSX panel. See the [Couatl v2 SDK reference](<docs/GSX Couatl Remote API v2 SDK Reference.pdf>) for the wire protocol.
+
+- **GSX offline or waiting.** With MSFS and Couatl running, open `http://127.0.0.1:8744/` on the simulator PC. Substitute your configured port. If the page does not load, check the Remote Control server setting in the GSX panel. If Couatl is starting or restarting, wait for GSX to finish loading.
+- **Transmission blocked.** Check the separate SimConnect connection and ground-speed display. GSXComms uses simulator telemetry for the transmission speed check and local crew accent selection.
+- **Service or menu choice unavailable.** Read the current GSX menu or wait for the service to become available. If the pilot changes the in-sim menu, choose again from the updated page. Follow-up questions can appear in either interface.
+- **Connection lost during a request.** Check the service status or the in-sim menu once GSX reconnects before requesting the action again. A request can take effect even if the connection closes before GSX acknowledges it.
+- **Equipment audio.** GSXComms uses Couatl's reported GPU connection state for connect and disconnect cues. Equipment with unknown physical state uses neutral cues.
+
+The source build includes `build/gsxremotecontrol.exe`. Press **M** to toggle the current menu, **1** through **9** to select, **0** to close, or **Q** to quit. Start with `--ipc` for the line-based interface. `GET_MENU` reports the current options, disabled flags, and text prompt. `SELECT:<index>` uses a zero-based index. For a text prompt, send `SUBMIT_INPUT:{"gen":7,"text":"Gate A12"}` or `CANCEL_INPUT:7` with the generation returned by `GET_MENU`.
 
 ## Speech and settings
 

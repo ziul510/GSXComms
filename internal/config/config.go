@@ -206,7 +206,7 @@ func decode(data []byte) (Values, error) {
 	for _, name := range []string{
 		"use_gsx_choice", "menu_delay", "key_delay", "auto_choice_delay", "menu_hotkey", "require_sim_ptt",
 		"first_launch", "model_downloaded_parakeet", "model_downloaded_orukeet", "model_downloaded_kokoro-82m-am-adam", "legacy_accent_dir",
-		"enable_gsx_menu_text_correction", "show_topmost",
+		"enable_gsx_menu_text_correction", "show_topmost", "gsx_hotfix_completed",
 	} {
 		delete(values, name)
 	}

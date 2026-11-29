@@ -244,27 +244,23 @@ func accentSetupView(ctx context.Context, archives, recordings string, prefs con
 	}, func() bool { return saving }
 }
 
-func (s *state) accentCue(dir, pack, accentName, service, option, voice string) ([]byte, int) {
-	folder, action := service, ""
+func (s *state) accentCue(dir, pack, accentName, service, voice string) ([]byte, int) {
+	folder, recording := service, voice
 	switch service {
 	case "greeting":
 		folder = "goahead"
 	case "error":
 		folder = "recogerror"
-	case "jetway", "stairs", "gpu":
-		if service == "jetway" {
+	case gpuConnectCue, gpuDisconnectCue, "jetway-connect", "jetway-disconnect", "stairs-connect", "stairs-disconnect":
+		// The packs use a shared folder and filenames for each direction
+		var action string
+		folder, action, _ = strings.Cut(service, "-")
+		if folder == "jetway" {
 			folder = "jetways"
 		}
-		action = "connect"
-		option = strings.ToLower(option)
-		for _, word := range []string{"disconnect", "remove", "retract", "undock"} {
-			if strings.Contains(option, word) {
-				action = "disconnect"
-				break
-			}
-		}
+		recording = voice + action
 	}
-	clip := strings.ToLower(filepath.Join(accentName, folder, voice+action+"11.ai.mp3"))
+	clip := strings.ToLower(filepath.Join(accentName, folder, recording+"11.ai.mp3"))
 	// Try the current pack layout before looking in older extraction locations.
 	for _, relative := range []string{pack, "Extracted", ""} {
 		if pcm, rate := s.loadClip(filepath.Join(dir, relative, clip)); len(pcm) > 0 {
@@ -376,7 +372,7 @@ func (s *state) regionalCue(next playback) ([]byte, int, string) {
 			continue
 		}
 		// Try the next accent if this pack lacks the recording for the requested cue.
-		if pcm, rate := s.accentCue(recordings, pack, name, next.cue, next.option, next.voice); len(pcm) > 0 {
+		if pcm, rate := s.accentCue(recordings, pack, name, next.cue, next.voice); len(pcm) > 0 {
 			return pcm, rate, name
 		}
 	}
