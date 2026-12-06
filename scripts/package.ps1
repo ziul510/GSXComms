@@ -1,12 +1,18 @@
 # Copyright 2026 ziul510
 # SPDX-License-Identifier: Apache-2.0
 
-param([string]$PackageName = 'GSXComms-Windows-x64')
+param([string]$Tag = 'manual')
 $ErrorActionPreference = 'Stop'
+if ($Tag -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+    throw 'The tag contains unsupported filename characters.'
+}
 Set-Location (Join-Path $PSScriptRoot '..')
 $repo = $PWD.Path
 $release = New-Item -ItemType Directory -Path 'dist/release' -Force
-$zip = Join-Path $release.FullName "$PackageName.zip"
+$exeName = "GSXComms-$Tag.exe"
+$exe = Join-Path $release.FullName $exeName
+$zipName = "GSXComms-$Tag-x64.zip"
+$zip = Join-Path $release.FullName $zipName
 $partial = "$zip.partial"
 
 $packs = @(Get-ChildItem -LiteralPath 'Accents' -File -Filter '*.zip')
@@ -36,4 +42,7 @@ try {
 } finally { $stream.Dispose() }
 
 Move-Item -LiteralPath $partial -Destination $zip -Force
-Get-Item -LiteralPath $zip
+Copy-Item -LiteralPath 'build/GSXComms.exe' -Destination $exe -Force
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$zip.sha256", "$hash  $zipName" + [char]10, [Text.UTF8Encoding]::new($false))
+Get-Item -LiteralPath $exe, $zip, "$zip.sha256"
