@@ -23,6 +23,28 @@ import (
 var user = windows.NewLazySystemDLL("user32.dll")
 var captureKey atomic.Uint32
 var selectingKey atomic.Bool
+var getForegroundWindow = user.NewProc("GetForegroundWindow")
+
+const vkSpace = 0x20
+
+// Identify the foreground Settings window without reading UI-owned state
+type settingsKeyboardTarget struct {
+	window *gui.Window
+	hwnd   uintptr
+}
+
+// Reserve Space only for model deletion controls in the foreground
+func (target *settingsKeyboardTarget) ownsSpace(foreground uintptr) bool {
+	// An unfocused Settings window can still retain its last focused widget
+	if target.hwnd == 0 || target.hwnd != foreground {
+		return false
+	}
+	focus := target.window.FocusID()
+	const confirm = gui.IDSep + modelDeleteConfirmID
+	return strings.HasPrefix(focus, settingsScrollID+gui.IDSep+"delete-") ||
+		strings.HasSuffix(focus, confirm) ||
+		strings.HasSuffix(focus, confirm+"-no") || strings.HasSuffix(focus, confirm+"-yes")
+}
 
 type keyboardMsg struct {
 	window         uintptr
@@ -112,7 +134,7 @@ func bindingKey(b config.Binding) uint32 {
 		return uint32(0x6f + n)
 	}
 	return map[string]uint32{
-		"SPACE": 0x20, "ENTER": 0x0d, "TAB": 0x09, "BACKSPACE": 0x08, "CAPS LOCK": 0x14,
+		"SPACE": vkSpace, "ENTER": 0x0d, "TAB": 0x09, "BACKSPACE": 0x08, "CAPS LOCK": 0x14,
 		"LEFT CTRL": 0xa2, "RIGHT CTRL": 0xa3, "CTRL": 0xa2, "LEFT SHIFT": 0xa0, "RIGHT SHIFT": 0xa1, "SHIFT": 0xa0,
 		"LEFT ALT": 0xa4, "RIGHT ALT": 0xa5, "ALT": 0xa4, "ALT GR": 0xa5, "LEFT WINDOWS": 0x5b, "RIGHT WINDOWS": 0x5c,
 		"PAGE UP": 0x21, "PAGE DOWN": 0x22, "END": 0x23, "HOME": 0x24, "LEFT": 0x25, "UP": 0x26, "RIGHT": 0x27, "DOWN": 0x28,
@@ -131,7 +153,7 @@ func bindingForKey(key uint32) config.Binding {
 		name = fmt.Sprintf("F%d", key-0x6f)
 	}
 	switch key {
-	case 0x20:
+	case vkSpace:
 		name = "Space"
 	case 0xa2:
 		name = "Left Ctrl"
@@ -147,27 +169,51 @@ func bindingForKey(key uint32) config.Binding {
 }
 
 func (s *state) keyboardEvent(key uint32, down bool) {
+	settingsOwnsSpace := false
+	// Capture focus before the queued handler can see a later window focus change
+	if key == vkSpace && down {
+		if target := s.settingsKeyboard.Load(); target != nil {
+			foreground, _, _ := getForegroundWindow.Call()
+			settingsOwnsSpace = target.ownsSpace(foreground)
+		}
+	}
 	s.async(func() {
-		if s.binding != nil {
-			// A release from the old binding still needs to stop any active recording
-			if !down && key == captureKey.Load() {
-				s.record(false)
-			}
-			// Bind only on presses and use Escape to cancel
-			if down {
-				if key == 0x1b {
-					s.binding(config.Binding{})
-				} else if key != 0x0d {
-					// Enter can activate the dialog's focused control, so reserve it for the dialog.
-					s.binding(bindingForKey(key))
-				}
-			}
-			return
-		}
-		if key == captureKey.Load() {
-			s.record(down)
-		}
+		s.applyKeyboardEvent(key, down, settingsOwnsSpace)
 	})
+}
+
+// Keep a Space press reserved through release, even if focus moves during the hold
+func (s *state) applyKeyboardEvent(key uint32, down, settingsOwnsSpace bool) {
+	// Always clear the latch on release so the next Space can start PTT
+	if key == vkSpace && !down {
+		s.pttSpaceSuppressed = false
+	}
+	if s.binding != nil {
+		// A release from the old binding still needs to stop any active recording
+		if !down && key == captureKey.Load() {
+			s.record(false)
+		}
+		// Bind only on presses and use Escape to cancel
+		if down {
+			if key == 0x1b {
+				s.binding(config.Binding{})
+			} else if key != 0x0d {
+				// Enter can activate the dialog's focused control, so reserve it for the dialog.
+				s.binding(bindingForKey(key))
+			}
+		}
+		return
+	}
+	if key == captureKey.Load() {
+		// Key repeats must not start recording after a reserved hold loses focus
+		if key == vkSpace && down {
+			s.pttSpaceSuppressed = s.pttSpaceSuppressed || settingsOwnsSpace
+			if s.pttSpaceSuppressed {
+				return
+			}
+		}
+		s.record(down)
+	}
 }
 
 func (s *state) rebind(parent *gui.Window) {

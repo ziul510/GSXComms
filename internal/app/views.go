@@ -18,6 +18,8 @@ import (
 const (
 	controlTextSize  = 14
 	settingsTextSize = 12
+	settingsScrollID = "settings-scroll"
+	settingsTitle    = "Settings"
 )
 
 // Use the Windows UI font for app labels and controls
@@ -413,7 +415,7 @@ func (s *state) save(next config.Values, then func(error)) {
 func (s *state) openSettings() {
 	// Focus the existing dialog so two settings drafts cannot compete.
 	if s.settingsOpen {
-		focusWindow("Settings")
+		focusWindow(settingsTitle)
 		return
 	}
 	s.settingsOpen = true
@@ -445,6 +447,7 @@ func (s *state) openSettings() {
 	closeSettings := func() {
 		if !closed {
 			closed = true
+			s.settingsKeyboard.Store(nil)
 			if setup.cancel != nil {
 				setup.cancel()
 			}
@@ -735,7 +738,7 @@ func (s *state) openSettings() {
 		readerStatus := setup.local["kokoro"]
 		// Offer deletion for partial model files even though they cannot be used for speech.
 		if setup.canDeleteModel(s, "kokoro") {
-			body = append(body, setup.modelDeleteButton(s, w, "kokoro", "menu reader", "Delete menu reader model", saving || setup.running != "" || readerSaving))
+			body = append(body, setup.modelDeleteButton(s, w, "kokoro", "menu reader", "Hold to delete menu reader model", saving || setup.running != "" || readerSaving))
 		}
 		// Offer a separate repair action if readout is enabled but its model is missing.
 		if readerEnabled && !readerStatus.ready && !readerDownloading {
@@ -795,7 +798,7 @@ func (s *state) openSettings() {
 			Content: []gui.View{
 				gap(1, 16), labelRow(bold("Settings", 18, ink), 28), gap(1, 12),
 				gui.Column(gui.ContainerCfg{
-					ID: "settings-scroll", Sizing: gui.FillFill, Scrollable: true, ScrollMode: gui.ScrollVerticalOnly, ScrollbarCfgY: &slimScrollbar,
+					ID: settingsScrollID, Sizing: gui.FillFill, Scrollable: true, ScrollMode: gui.ScrollVerticalOnly, ScrollbarCfgY: &slimScrollbar,
 					Padding: scrollPadding, Spacing: gui.SpacingPx(16), SizeBorder: gui.NoBorder, Content: body,
 				}),
 				gap(1, 8),
@@ -812,8 +815,11 @@ func (s *state) openSettings() {
 		})
 	}
 	message = "Changes applied on save"
-	closeWindow = s.dialog(gui.WindowCfg{Title: "Settings", Width: 520, Height: 820, MinWidth: 480, MinHeight: 680,
-		OnInit: func(*gui.Window) { focusWindow("Settings") }}, busy, closeSettings, view)
+	closeWindow = s.dialog(gui.WindowCfg{Title: settingsTitle, Width: 520, Height: 820, MinWidth: 480, MinHeight: 680,
+		OnInit: func(w *gui.Window) {
+			s.settingsKeyboard.Store(&settingsKeyboardTarget{window: w, hwnd: windowByTitle(settingsTitle)})
+			focusWindow(settingsTitle)
+		}}, busy, closeSettings, view)
 	go func() {
 		// Enumerating audio devices can block, so open Settings with its defaults first
 		in, out := audioDevices(true), audioDevices(false)

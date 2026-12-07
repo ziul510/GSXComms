@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	glyph "github.com/go-gui-org/go-glyph"
 	"github.com/go-gui-org/go-gui/gui"
@@ -171,7 +172,7 @@ func (setup *speechSetup) localCard(s *state, w *gui.Window, id, label string, s
 		if id == "parakeet" {
 			name = "NVIDIA Parakeet"
 		}
-		actions = append(actions, setup.modelDeleteButton(s, w, id, name, "Delete", busy))
+		actions = append(actions, setup.modelDeleteButton(s, w, id, name, "Hold to delete", busy))
 	}
 	return speechCard(label, note, actions...)
 }
@@ -222,22 +223,48 @@ func (setup *speechSetup) canDeleteModel(s *state, id string) bool {
 	}
 }
 
-// Confirm deletion through the same dialog for mouse, keyboard, and screen readers
+const modelDeleteConfirmID = "confirm-model-delete"
+
+// Keep deletion guarded when a screen reader invokes the hold button directly
 func (setup *speechSetup) modelDeleteButton(s *state, w *gui.Window, id, name, label string, disabled bool) gui.View {
 	action := "Delete " + name + " model"
 	control := modelButtonConfig("delete-"+id, "Delete", 0, disabled, func() {
-		w.NativeConfirmDialog(gui.NativeConfirmDialogCfg{
-			Title: action + "?", Body: action + " files from this computer?", Level: gui.AlertWarning,
-			OnDone: func(result gui.NativeAlertResult, _ *gui.Window) {
-				// Recheck the model because its status can change while the dialog is open
-				if result.Status == gui.DialogOK && !w.CloseRequested() && !setup.savingProvider && setup.canDeleteModel(s, id) {
-					setup.runLocal(s, w, id, "Deleting", nil)
-				}
+		// Focus the message so the key that completed the hold cannot click either button
+		w.Dialog(gui.DialogCfg{
+			DialogType: gui.DialogCustom, FocusID: modelDeleteConfirmID, Title: action + "?",
+			// Keep the confirmation inside the minimum-width Settings window
+			Width: 400,
+			CustomView: func(w *gui.Window) gui.View {
+				return gui.Column(gui.ContainerCfg{
+					Sizing: gui.FillFit, Padding: gui.NoPadding, SizeBorder: gui.NoBorder,
+					Content: []gui.View{
+						gui.Text(gui.TextCfg{
+							ID: modelDeleteConfirmID, Focusable: true, Mode: gui.TextModeWrap,
+							Text: action + " files from this computer?",
+						}),
+						gui.Row(gui.ContainerCfg{
+							Sizing: gui.FillFit, HAlign: gui.HAlignEnd, Padding: gui.NoPadding,
+							SizeBorder: gui.NoBorder, Spacing: gui.SpacingPx(8),
+							Content: []gui.View{
+								button(modelDeleteConfirmID+"-no", "Cancel", 0, false, false, w.DialogDismiss),
+								button(modelDeleteConfirmID+"-yes", "Delete", 0, true, false, func() {
+									w.DialogDismiss()
+									// The model may have become active while confirmation was open
+									if !w.CloseRequested() && !setup.savingProvider && setup.canDeleteModel(s, id) {
+										setup.runLocal(s, w, id, "Deleting", nil)
+									}
+								}),
+							},
+						}),
+					},
+				})
 			},
 		})
 	})
+	// Restore the deliberate hold while retaining confirmation for assistive activation
+	control.HoldDuration = 750 * time.Millisecond
 	control.A11YLabel = action
-	control.A11YDescription = "Opens a confirmation dialog"
+	control.A11YDescription = "Activate to open a confirmation dialog"
 	control.Content = []gui.View{text(label, 11, red)}
 	return gui.Button(control)
 }

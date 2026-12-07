@@ -437,13 +437,16 @@ func TestSpeechCardsExposeRecoveryActions(t *testing.T) {
 
 // Capture the same button names and press callback exposed to screen readers
 type modelConfirmPlatform struct {
-	presetConfirmPlatform
+	gui.NativePlatform
 	nodes []gui.A11yNode
 	press func(int, int)
 }
 
-// Register the assistive input path without opening a real desktop dialog
+// Register the assistive input path without a desktop accessibility backend
 func (p *modelConfirmPlatform) A11yInit(press func(int, int)) { p.press = press }
+
+func (*modelConfirmPlatform) A11yDestroy()                                     {}
+func (*modelConfirmPlatform) SetSystemAppearanceCallback(func(gui.Appearance)) {}
 
 // Retain the names used to find the actions in the next accessibility press
 func (p *modelConfirmPlatform) A11ySync(nodes []gui.A11yNode, _, _ int) {
@@ -453,7 +456,7 @@ func (p *modelConfirmPlatform) A11ySync(nodes []gui.A11yNode, _, _ int) {
 // Assistive activation must identify the model and wait for explicit confirmation
 func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
 	s := &state{ctx: t.Context(), dir: t.TempDir(), cfg: config.Defaults()}
-	w := gui.NewTestWindow(t, gui.WindowCfg{})
+	w := gui.NewTestWindow(t, gui.WindowCfg{Width: 480, Height: 680})
 	s.main = w
 	setup := speechSetup{local: map[string]localModelStatus{
 		"orukeet": {cached: true}, "parakeet": {cached: true},
@@ -462,7 +465,7 @@ func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
 	if err := os.MkdirAll(model.Directory(s.dir), 0700); err != nil {
 		t.Fatal(err)
 	}
-	p := &modelConfirmPlatform{presetConfirmPlatform: presetConfirmPlatform{status: gui.DialogCancel}}
+	p := &modelConfirmPlatform{}
 	w.SetNativePlatform(p)
 	w.TestRender(func(w *gui.Window) gui.View {
 		return gui.Column(gui.ContainerCfg{Content: []gui.View{
@@ -477,16 +480,55 @@ func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
 		t.Fatal("each model needs its own accessible delete action")
 	}
 	p.press(gui.A11yActionPress, parakeet)
-	// The accessibility callback queues the native dialog for the next frame
 	w.FrameFn()
-	w.FrameFn()
-	if !strings.Contains(p.body, "NVIDIA Parakeet") || setup.running != "" || !model.Cached(s.dir) {
-		t.Fatalf("canceling %q must leave the model files in place", p.body)
+	titleVisible := slices.ContainsFunc(w.Renderers(), func(cmd gui.RenderCmd) bool {
+		return cmd.Kind == gui.RenderText && cmd.Text == "Delete NVIDIA Parakeet model?"
+	})
+	if !w.DialogIsVisible() || !titleVisible || setup.running != "" || !model.Cached(s.dir) {
+		t.Fatal("assistive activation must show a named confirmation before deleting")
+	}
+	if err := w.TestKey(w.FocusID(), gui.KeyEscape, 0); err != nil {
+		t.Fatal(err)
+	}
+	if w.DialogIsVisible() || !model.Cached(s.dir) {
+		t.Fatal("canceling confirmation must leave the model files in place")
+	}
+	w.TestStep(0)
+	if err := w.TestClick("delete-parakeet"); err != nil {
+		t.Fatal(err)
+	}
+	w.TestStep(time.Second)
+	if w.DialogIsVisible() {
+		t.Fatal("a short mouse click opened the confirmation")
 	}
 
-	// Only an accepted confirmation starts removing files
-	p.status = gui.DialogOK
-	if err := w.TestClick("delete-parakeet"); err != nil {
+	// A fresh Space hold opens confirmation only when it reaches the hold duration
+	if err := w.TestFocus("delete-parakeet"); err != nil {
+		t.Fatal(err)
+	}
+	w.TestStep(0)
+	w.EventFn(&gui.Event{Type: gui.EventKeyDown, KeyCode: gui.KeySpace})
+	w.TestStep(500 * time.Millisecond)
+	if w.DialogIsVisible() {
+		t.Fatal("confirmation appeared before the hold completed")
+	}
+	w.TestStep(300 * time.Millisecond)
+	w.TestStep(0)
+	if !w.DialogIsVisible() {
+		t.Fatal("completed Space hold did not open confirmation")
+	}
+	focus := w.FocusID()
+	scope, _, ok := strings.Cut(focus, gui.IDSep)
+	if !ok || focus != gui.ScopeID(scope, modelDeleteConfirmID) {
+		t.Fatalf("confirmation started with unexpected focus %q", focus)
+	}
+	// An auto-repeat and release from the original hold must leave the prompt open
+	w.EventFn(&gui.Event{Type: gui.EventKeyDown, KeyCode: gui.KeySpace, KeyRepeat: true})
+	w.EventFn(&gui.Event{Type: gui.EventKeyUp, KeyCode: gui.KeySpace})
+	if !w.DialogIsVisible() || setup.running != "" || !model.Cached(s.dir) {
+		t.Fatal("the original Space press accepted or dismissed the confirmation")
+	}
+	if err := w.TestClick(gui.ScopeID(scope, modelDeleteConfirmID+"-yes")); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -496,6 +538,38 @@ func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
 	}
 	if setup.running != "" || model.Cached(s.dir) {
 		t.Fatal("accepted confirmation did not delete the model files")
+	}
+}
+
+// A reserved Space stays out of PTT through repeats, then works after release
+func TestSettingsDeleteSpaceDoesNotTriggerPTT(t *testing.T) {
+	prior := captureKey.Swap(vkSpace)
+	t.Cleanup(func() { captureKey.Store(prior) })
+	s := &state{processing: true}
+	w := gui.NewTestWindow(t, gui.WindowCfg{})
+	target := settingsKeyboardTarget{window: w, hwnd: 1}
+	w.SetFocus(gui.ScopeID(settingsScrollID, "delete-orukeet"))
+	if !target.ownsSpace(1) || target.ownsSpace(2) {
+		t.Fatal("Space should be reserved only in the foreground Settings window")
+	}
+	w.SetFocus(gui.ScopeID("dialog", modelDeleteConfirmID+"-yes"))
+	if !target.ownsSpace(1) {
+		t.Fatal("the delete confirmation did not reserve Space")
+	}
+	w.SetFocus(gui.ScopeID(settingsScrollID, "delete-orukeet"))
+	s.applyKeyboardEvent(vkSpace, true, target.ownsSpace(1))
+	w.SetFocus(gui.ScopeID(settingsScrollID, "volume_voice"))
+	if target.ownsSpace(1) {
+		t.Fatal("Space should remain available on unrelated controls")
+	}
+	s.applyKeyboardEvent(vkSpace, true, target.ownsSpace(1))
+	if s.pttHeld {
+		t.Fatal("a reserved Space hold started PTT after focus moved")
+	}
+	s.applyKeyboardEvent(vkSpace, false, false)
+	s.applyKeyboardEvent(vkSpace, true, false)
+	if !s.pttHeld {
+		t.Fatal("a fresh Space press outside the delete controls did not reach PTT")
 	}
 }
 
