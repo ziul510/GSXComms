@@ -522,13 +522,21 @@ func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
 	if !ok || focus != gui.ScopeID(scope, modelDeleteConfirmID) {
 		t.Fatalf("confirmation started with unexpected focus %q", focus)
 	}
+	// The initial focus must not turn the message into selectable text
+	target, ok := w.TestRender(nil).FindByID(focus)
+	if !ok || !target.Shape.FocusSkip || target.Shape.A11YRole != gui.AccessRoleGroup {
+		t.Fatal("confirmation should initially focus the non-text accessibility group")
+	}
 	// An auto-repeat and release from the original hold must leave the prompt open
 	w.EventFn(&gui.Event{Type: gui.EventKeyDown, KeyCode: gui.KeySpace, KeyRepeat: true})
 	w.EventFn(&gui.Event{Type: gui.EventKeyUp, KeyCode: gui.KeySpace})
 	if !w.DialogIsVisible() || setup.running != "" || !model.Cached(s.dir) {
 		t.Fatal("the original Space press accepted or dismissed the confirmation")
 	}
-	if err := w.TestClick(gui.ScopeID(scope, modelDeleteConfirmID+"-yes")); err != nil {
+	if got, err := w.TestTab(gui.TabForward); err != nil || got != gui.ScopeID(focus, modelDeleteConfirmID+"-no") {
+		t.Fatalf("Tab should focus Cancel, got %q, err %v", got, err)
+	}
+	if err := w.TestClick(gui.ScopeID(focus, modelDeleteConfirmID+"-yes")); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(3 * time.Second)

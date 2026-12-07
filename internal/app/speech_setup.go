@@ -229,17 +229,19 @@ const modelDeleteConfirmID = "confirm-model-delete"
 func (setup *speechSetup) modelDeleteButton(s *state, w *gui.Window, id, name, label string, disabled bool) gui.View {
 	action := "Delete " + name + " model"
 	control := modelButtonConfig("delete-"+id, "Delete", 0, disabled, func() {
-		// Focus the message so the key that completed the hold cannot click either button
 		w.Dialog(gui.DialogCfg{
 			DialogType: gui.DialogCustom, FocusID: modelDeleteConfirmID, Title: action + "?",
 			// Keep the confirmation inside the minimum-width Settings window
 			Width: 400,
 			CustomView: func(w *gui.Window) gui.View {
 				return gui.Column(gui.ContainerCfg{
+					// Take initial focus away from the text and skip to the buttons on Tab
+					ID: modelDeleteConfirmID, Focusable: true, FocusSkip: true,
+					A11YRole: gui.AccessRoleGroup, A11YCfg: gui.A11YCfg{A11YLabel: action + "?"},
 					Sizing: gui.FillFit, Padding: gui.NoPadding, SizeBorder: gui.NoBorder,
 					Content: []gui.View{
 						gui.Text(gui.TextCfg{
-							ID: modelDeleteConfirmID, Focusable: true, Mode: gui.TextModeWrap,
+							Mode: gui.TextModeWrap,
 							Text: action + " files from this computer?",
 						}),
 						gui.Row(gui.ContainerCfg{
