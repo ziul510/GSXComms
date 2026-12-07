@@ -435,36 +435,67 @@ func TestSpeechCardsExposeRecoveryActions(t *testing.T) {
 	}
 }
 
-// A short click must never invoke model deletion
-func TestModelDeleteButtonRequiresHold(t *testing.T) {
+// Capture the same button names and press callback exposed to screen readers
+type modelConfirmPlatform struct {
+	presetConfirmPlatform
+	nodes []gui.A11yNode
+	press func(int, int)
+}
+
+// Register the assistive input path without opening a real desktop dialog
+func (p *modelConfirmPlatform) A11yInit(press func(int, int)) { p.press = press }
+
+// Retain the names used to find the actions in the next accessibility press
+func (p *modelConfirmPlatform) A11ySync(nodes []gui.A11yNode, _, _ int) {
+	p.nodes = slices.Clone(nodes)
+}
+
+// Assistive activation must identify the model and wait for explicit confirmation
+func TestModelDeleteRequiresNamedConfirmation(t *testing.T) {
+	s := &state{ctx: t.Context(), dir: t.TempDir(), cfg: config.Defaults()}
 	w := gui.NewTestWindow(t, gui.WindowCfg{})
-	calls := 0
-	w.TestRender(func(*gui.Window) gui.View {
-		return modelDeleteButton("delete-model", "Hold to delete", 92, false, func() { calls++ })
-	})
-	w.TestStep(0)
-	if err := w.TestClick("delete-model"); err != nil {
+	s.main = w
+	setup := speechSetup{local: map[string]localModelStatus{
+		"orukeet": {cached: true}, "parakeet": {cached: true},
+	}}
+	model, _ := models.Lookup("parakeet")
+	if err := os.MkdirAll(model.Directory(s.dir), 0700); err != nil {
 		t.Fatal(err)
 	}
-	w.TestStep(time.Second)
-	if calls != 0 {
-		t.Fatal("a short click deleted the model")
+	p := &modelConfirmPlatform{presetConfirmPlatform: presetConfirmPlatform{status: gui.DialogCancel}}
+	w.SetNativePlatform(p)
+	w.TestRender(func(w *gui.Window) gui.View {
+		return gui.Column(gui.ContainerCfg{Content: []gui.View{
+			setup.localCard(s, w, "orukeet", "Orukeet", false),
+			setup.localCard(s, w, "parakeet", "NVIDIA Parakeet", false),
+		}})
+	})
+	w.FrameFn()
+	parakeet := slices.IndexFunc(p.nodes, func(n gui.A11yNode) bool { return n.Label == "Delete NVIDIA Parakeet model" })
+	orukeet := slices.IndexFunc(p.nodes, func(n gui.A11yNode) bool { return n.Label == "Delete Orukeet model" })
+	if p.press == nil || parakeet < 0 || orukeet < 0 {
+		t.Fatal("each model needs its own accessible delete action")
 	}
-	node, ok := w.TestRender(nil).FindByID("delete-model")
-	if !ok {
-		t.Fatal("missing model delete button")
+	p.press(gui.A11yActionPress, parakeet)
+	// The accessibility callback queues the native dialog for the next frame
+	w.FrameFn()
+	w.FrameFn()
+	if !strings.Contains(p.body, "NVIDIA Parakeet") || setup.running != "" || !model.Cached(s.dir) {
+		t.Fatalf("canceling %q must leave the model files in place", p.body)
 	}
-	x, y := node.Shape.X+node.Shape.Width/2, node.Shape.Y+node.Shape.Height/2
-	w.EventFn(&gui.Event{Type: gui.EventMouseDown, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
-	w.TestStep(500 * time.Millisecond)
-	if calls != 0 {
-		t.Fatal("delete fired before the hold finished")
+
+	// Only an accepted confirmation starts removing files
+	p.status = gui.DialogOK
+	if err := w.TestClick("delete-parakeet"); err != nil {
+		t.Fatal(err)
 	}
-	w.TestStep(300 * time.Millisecond)
-	w.TestStep(0)
-	w.EventFn(&gui.Event{Type: gui.EventMouseUp, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
-	if calls != 1 {
-		t.Fatalf("a completed hold must delete exactly once, got %d calls", calls)
+	deadline := time.Now().Add(3 * time.Second)
+	for setup.running != "" && time.Now().Before(deadline) {
+		w.FrameFn()
+		time.Sleep(time.Millisecond)
+	}
+	if setup.running != "" || model.Cached(s.dir) {
+		t.Fatal("accepted confirmation did not delete the model files")
 	}
 }
 

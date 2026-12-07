@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	glyph "github.com/go-gui-org/go-glyph"
 	"github.com/go-gui-org/go-gui/gui"
@@ -165,15 +164,14 @@ func (setup *speechSetup) localCard(s *state, w *gui.Window, id, label string, s
 			setup.useProvider(s, w, id, nil)
 		}))
 	}
-	other := "parakeet"
-	if id == other {
-		other = "orukeet"
-	}
 	// Keep recovery for partial files and protect the last working local model
-	if status.cached && setup.running != id && !loading && (!status.ready || (!inUse && setup.local[other].ready)) {
-		actions = append(actions, modelDeleteButton("delete-"+id, "Hold to delete", 92, busy, func() {
-			setup.runLocal(s, w, id, "Deleting", nil)
-		}))
+	if setup.canDeleteModel(s, id) {
+		name := "Orukeet"
+		// Use the name shown in the card when announcing its delete action
+		if id == "parakeet" {
+			name = "NVIDIA Parakeet"
+		}
+		actions = append(actions, setup.modelDeleteButton(s, w, id, name, "Delete", busy))
 	}
 	return speechCard(label, note, actions...)
 }
@@ -182,7 +180,7 @@ func modelButton(id, label string, width float32, disabled bool, click func()) g
 	return gui.Button(modelButtonConfig(id, label, width, disabled, click))
 }
 
-// Share the compact action style between immediate and hold buttons
+// Share the compact action style with named model delete buttons
 func modelButtonConfig(id, label string, width float32, disabled bool, click func()) gui.ButtonCfg {
 	control := sizedButtonConfig(id, label, width, 11, label == "Use", disabled, click)
 	control.Height, control.Radius = 30, gui.RadiusPx(3)
@@ -202,13 +200,44 @@ func modelButtonConfig(id, label string, width float32, disabled bool, click fun
 	return control
 }
 
-// Require a deliberate hold before removing downloaded model files
-func modelDeleteButton(id, label string, width float32, disabled bool, click func()) gui.View {
-	control := modelButtonConfig(id, "Delete", width, disabled, click)
-	// A brief accidental click should leave the download intact
-	control.HoldDuration = 750 * time.Millisecond
-	control.A11YLabel = label
-	control.A11YDescription = "Deletes the downloaded model files"
+// Allow cleanup of partial files and protect models still needed by the app
+func (setup *speechSetup) canDeleteModel(s *state, id string) bool {
+	status := setup.local[id]
+	// A busy model must stay on disk until its operation ends
+	if !status.cached || setup.running == id || s.speechLoading == id {
+		return false
+	}
+	// Partial files can be cleared even when their model is selected
+	if !status.ready {
+		return true
+	}
+	// Only a spare recognizer may be removed after a complete download
+	switch id {
+	case "parakeet":
+		return config.Get[string](s.cfg, "speech_provider") != id && setup.local["orukeet"].ready
+	case "orukeet":
+		return config.Get[string](s.cfg, "speech_provider") != id && setup.local["parakeet"].ready
+	default:
+		return false
+	}
+}
+
+// Confirm deletion through the same dialog for mouse, keyboard, and screen readers
+func (setup *speechSetup) modelDeleteButton(s *state, w *gui.Window, id, name, label string, disabled bool) gui.View {
+	action := "Delete " + name + " model"
+	control := modelButtonConfig("delete-"+id, "Delete", 0, disabled, func() {
+		w.NativeConfirmDialog(gui.NativeConfirmDialogCfg{
+			Title: action + "?", Body: action + " files from this computer?", Level: gui.AlertWarning,
+			OnDone: func(result gui.NativeAlertResult, _ *gui.Window) {
+				// Recheck the model because its status can change while the dialog is open
+				if result.Status == gui.DialogOK && !w.CloseRequested() && !setup.savingProvider && setup.canDeleteModel(s, id) {
+					setup.runLocal(s, w, id, "Deleting", nil)
+				}
+			},
+		})
+	})
+	control.A11YLabel = action
+	control.A11YDescription = "Opens a confirmation dialog"
 	control.Content = []gui.View{text(label, 11, red)}
 	return gui.Button(control)
 }

@@ -508,6 +508,50 @@ func TestSettingsSliderAccumulatesWin32WheelPackets(t *testing.T) {
 	}
 }
 
+// A prior frame at either limit must not swallow the second direction
+func TestSettingsSliderKeepsSameFrameReversalAtLimits(t *testing.T) {
+	for _, limit := range []struct {
+		name  string
+		value int
+		first float32
+	}{
+		{name: "minimum", value: 10, first: 1},
+		{name: "maximum", value: 120, first: -1},
+	} {
+		t.Run(limit.name, func(t *testing.T) {
+			s := &state{cfg: config.Defaults(), host: gui.NewApp(), ctx: t.Context(), saves: make(chan *saveRequest, 1)}
+			s.cfg.Put("max_recording_seconds", limit.value)
+			s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
+			s.openSettings()
+			cfg := <-s.host.PendingOpen()
+			cfg.Width, cfg.Height = 480, 1800
+			w := gui.NewTestWindow(t, cfg)
+			const id = "settings-scroll:max_recording_seconds"
+			node, ok := w.TestRender(nil).FindByID(id)
+			if !ok {
+				t.Fatal("missing recording slider")
+			}
+			x, y := node.Shape.X+node.Shape.Width/2, node.Shape.Y+node.Shape.Height/2
+			lines := float32(win32WheelLines())
+			// Deliver both notches before the backend runs another frame
+			for _, delta := range []float32{limit.first, -limit.first} {
+				w.EventFn(&gui.Event{Type: gui.EventMouseScroll, MouseX: x, MouseY: y, ScrollY: delta * lines})
+			}
+			if err := w.TestClick("save"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case req := <-s.saves:
+				if got := config.Get[int](req.values, "max_recording_seconds"); got != limit.value {
+					t.Fatalf("recording limit = %d, want %d", got, limit.value)
+				}
+			default:
+				t.Fatal("Settings did not queue a save")
+			}
+		})
+	}
+}
+
 func TestSettingsTogglesAlignWithAndWithoutTooltips(t *testing.T) {
 	s := &state{cfg: config.Defaults(), host: gui.NewApp(), ctx: t.Context()}
 	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})

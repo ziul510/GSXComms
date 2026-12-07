@@ -568,8 +568,11 @@ func (s *state) openSettings() {
 				Padding: gui.NoPadding, Color: bg, ColorLeft: accent, ColorThumb: ink,
 				OnChange: func(v float32, ctx gui.EventCtx) {
 					ctx.Consume()
+					current := float32(config.Get[float64](draft, key))
+					e := ctx.Event
+					wheelEvent := e != nil && e.Type == gui.EventMouseScroll
 					// Win32 reports fractional wheel ticks as ordinary scroll events
-					if e := ctx.Event; e != nil && e.Type == gui.EventMouseScroll && !e.ScrollPrecise {
+					if wheelEvent && !e.ScrollPrecise {
 						acc := wheel[key]
 						detents := acc.add(ctx.Window.Now(), e.ScrollY, win32WheelLines())
 						wheel[key] = acc
@@ -577,8 +580,6 @@ func (s *state) openSettings() {
 						if detents == 0 {
 							return
 						}
-						// Several packets can arrive before the slider redraws
-						current := float32(config.Get[float64](draft, key))
 						v = min(max(current+float32(detents)*step, minv), maxv)
 					} else {
 						// Direct input starts a new adjustment
@@ -591,6 +592,10 @@ func (s *state) openSettings() {
 						draft.Put(key, v)
 					}
 					ctx.Window.InvalidateLayout()
+					// Refresh after leaving a limit so an immediate reversal can reach the slider
+					if wheelEvent && v != current && (current == minv || current == maxv) {
+						ctx.Window.Update()
+					}
 				},
 			})
 			value := fmt.Sprintf("%.0f%%", config.Get[float64](draft, key)*100)
@@ -729,10 +734,8 @@ func (s *state) openSettings() {
 		}
 		readerStatus := setup.local["kokoro"]
 		// Offer deletion for partial model files even though they cannot be used for speech.
-		if readerStatus.cached && !readerStatus.ready {
-			body = append(body, modelDeleteButton("delete-kokoro", "Hold to delete menu reader model", 180, saving || setup.running != "" || readerSaving, func() {
-				setup.runLocal(s, w, "kokoro", "Deleting", nil)
-			}))
+		if setup.canDeleteModel(s, "kokoro") {
+			body = append(body, setup.modelDeleteButton(s, w, "kokoro", "menu reader", "Delete menu reader model", saving || setup.running != "" || readerSaving))
 		}
 		// Offer a separate repair action if readout is enabled but its model is missing.
 		if readerEnabled && !readerStatus.ready && !readerDownloading {
