@@ -435,6 +435,39 @@ func TestSpeechCardsExposeRecoveryActions(t *testing.T) {
 	}
 }
 
+// A short click must never invoke model deletion
+func TestModelDeleteButtonRequiresHold(t *testing.T) {
+	w := gui.NewTestWindow(t, gui.WindowCfg{})
+	calls := 0
+	w.TestRender(func(*gui.Window) gui.View {
+		return modelDeleteButton("delete-model", "Hold to delete", 92, false, func() { calls++ })
+	})
+	w.TestStep(0)
+	if err := w.TestClick("delete-model"); err != nil {
+		t.Fatal(err)
+	}
+	w.TestStep(time.Second)
+	if calls != 0 {
+		t.Fatal("a short click deleted the model")
+	}
+	node, ok := w.TestRender(nil).FindByID("delete-model")
+	if !ok {
+		t.Fatal("missing model delete button")
+	}
+	x, y := node.Shape.X+node.Shape.Width/2, node.Shape.Y+node.Shape.Height/2
+	w.EventFn(&gui.Event{Type: gui.EventMouseDown, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
+	w.TestStep(500 * time.Millisecond)
+	if calls != 0 {
+		t.Fatal("delete fired before the hold finished")
+	}
+	w.TestStep(300 * time.Millisecond)
+	w.TestStep(0)
+	w.EventFn(&gui.Event{Type: gui.EventMouseUp, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
+	if calls != 1 {
+		t.Fatalf("a completed hold must delete exactly once, got %d calls", calls)
+	}
+}
+
 func TestEnabledMenuReaderCanRecoverIncompleteModel(t *testing.T) {
 	s := &state{dir: t.TempDir(), ctx: t.Context(), cfg: config.Defaults(), host: gui.NewApp()}
 	s.cfg.Put(config.MenuReadoutSetting, true)

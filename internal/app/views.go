@@ -128,7 +128,7 @@ func mainView(w *gui.Window) gui.View {
 	body := []gui.View{gui.Row(gui.ContainerCfg{
 		Sizing: gui.FillFixed, Height: 48, Color: card, ColorBorder: elevated, Radius: gui.RadiusPx(6),
 		Padding: gui.PadVH(0, 11), SizeBorder: gui.BorderPx(1), VAlign: gui.VAlignMiddle, Spacing: gui.SpacingPx(6),
-		Content: []gui.View{bold("PTT", 13, ink), bold(pttStatus, 13, pttColor), spacer(), text(binding, 11, bindingColor)},
+		Content: []gui.View{bold("PTT", 13, ink), bold(pttStatus, 13, pttColor), spacer(), speechStatusText(binding, bindingColor, gui.TextModeSingleLine)},
 	})}
 	// Only show the command field when typed input is enabled
 	if config.Get[bool](s.cfg, "enable_keyboard_input") {
@@ -331,9 +331,8 @@ type fullWidthTooltip struct{ gui.View }
 
 func (v fullWidthTooltip) GenerateLayout(w *gui.Window) gui.Layout {
 	layout := gui.GenerateViewLayout(v.View, w)
-	// Make the tooltip wrapper fill the row without inset so its control aligns with neighboring fields.
+	// Keep the tooltip control as wide as its neighboring fields
 	layout.Shape.Sizing = gui.FillFit
-	layout.Shape.Padding = gui.NoPadding
 	return layout
 }
 
@@ -464,6 +463,7 @@ func (s *state) openSettings() {
 		}
 	}
 	var inputs, outputs []audioDevice
+	wheel := make(map[string]sliderWheel)
 	help := map[string]string{
 		"enable_menu_matching":             "Use GSX menu labels to correct and match unrecognized commands.",
 		"mute_gsx_audio_during_crew_voice": "Mute Couatl while GSXComms speaks or sends a service command.",
@@ -567,13 +567,29 @@ func (s *state) openSettings() {
 				Size: 4, ThumbSize: 16, SizeBorder: gui.NoBorder, Radius: gui.NoRadius,
 				Padding: gui.NoPadding, Color: bg, ColorLeft: accent, ColorThumb: ink,
 				OnChange: func(v float32, ctx gui.EventCtx) {
+					ctx.Consume()
+					// Win32 reports fractional wheel ticks as ordinary scroll events
+					if e := ctx.Event; e != nil && e.Type == gui.EventMouseScroll && !e.ScrollPrecise {
+						acc := wheel[key]
+						detents := acc.add(ctx.Window.Now(), e.ScrollY, win32WheelLines())
+						wheel[key] = acc
+						// Wait for a full notch so small packets cannot change the draft
+						if detents == 0 {
+							return
+						}
+						// Several packets can arrive before the slider redraws
+						current := float32(config.Get[float64](draft, key))
+						v = min(max(current+float32(detents)*step, minv), maxv)
+					} else {
+						// Direct input starts a new adjustment
+						delete(wheel, key)
+					}
 					// The capture limit is read back from settings as an integer
 					if step == 1 {
 						draft.Put(key, int(v))
 					} else {
 						draft.Put(key, v)
 					}
-					ctx.Consume()
 					ctx.Window.InvalidateLayout()
 				},
 			})
@@ -709,12 +725,12 @@ func (s *state) openSettings() {
 			}))
 		}
 		if note := setup.local["kokoro"].message; note != "" {
-			body = append(body, wrapped(note, 11, muted))
+			body = append(body, speechStatusText(note, muted, gui.TextModeWrap))
 		}
 		readerStatus := setup.local["kokoro"]
 		// Offer deletion for partial model files even though they cannot be used for speech.
 		if readerStatus.cached && !readerStatus.ready {
-			body = append(body, modelButton("delete-kokoro", "Delete menu reader model", 180, saving || setup.running != "" || readerSaving, func() {
+			body = append(body, modelDeleteButton("delete-kokoro", "Hold to delete menu reader model", 180, saving || setup.running != "" || readerSaving, func() {
 				setup.runLocal(s, w, "kokoro", "Deleting", nil)
 			}))
 		}

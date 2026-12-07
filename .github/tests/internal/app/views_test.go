@@ -468,6 +468,46 @@ func TestSettingsSlidersUseTheAvailableWidth(t *testing.T) {
 	}
 }
 
+// A high-resolution wheel must move the saved capture limit by whole detents
+func TestSettingsSliderAccumulatesWin32WheelPackets(t *testing.T) {
+	s := &state{cfg: config.Defaults(), host: gui.NewApp(), ctx: t.Context(), saves: make(chan *saveRequest, 1)}
+	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
+	s.openSettings()
+	cfg := <-s.host.PendingOpen()
+	cfg.Width, cfg.Height = 480, 1800
+	w := gui.NewTestWindow(t, cfg)
+	w.TestStep(0)
+	layout := w.TestRender(nil)
+	const id = "settings-scroll:max_recording_seconds"
+	node, ok := layout.FindByID(id)
+	if !ok {
+		t.Fatal("missing recording slider")
+	}
+	x, y := node.Shape.X+node.Shape.Width/2, node.Shape.Y+node.Shape.Height/2
+	lines := float32(win32WheelLines())
+	// Exercise the Win32 event path, which reports one tenth of the configured lines
+	for range 10 {
+		e := gui.Event{Type: gui.EventMouseScroll, MouseX: x, MouseY: y, ScrollY: lines / 10}
+		w.EventFn(&e)
+		w.TestRender(nil)
+	}
+	// Two more notches in the same frame must both reach the draft
+	for range 2 {
+		w.EventFn(&gui.Event{Type: gui.EventMouseScroll, MouseX: x, MouseY: y, ScrollY: lines})
+	}
+	if err := w.TestClick("save"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case req := <-s.saves:
+		if got, want := config.Get[int](req.values, "max_recording_seconds"), config.Get[int](s.cfg, "max_recording_seconds")+3; got != want {
+			t.Fatalf("recording limit = %d, want %d", got, want)
+		}
+	default:
+		t.Fatal("Settings did not queue a save")
+	}
+}
+
 func TestSettingsTogglesAlignWithAndWithoutTooltips(t *testing.T) {
 	s := &state{cfg: config.Defaults(), host: gui.NewApp(), ctx: t.Context()}
 	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})

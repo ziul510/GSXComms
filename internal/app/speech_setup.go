@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	glyph "github.com/go-gui-org/go-glyph"
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/ziul510/GSXCommsGo/internal/config"
 	"github.com/ziul510/GSXCommsGo/internal/models"
@@ -169,7 +171,7 @@ func (setup *speechSetup) localCard(s *state, w *gui.Window, id, label string, s
 	}
 	// Keep recovery for partial files and protect the last working local model
 	if status.cached && setup.running != id && !loading && (!status.ready || (!inUse && setup.local[other].ready)) {
-		actions = append(actions, modelButton("delete-"+id, "Delete", 68, busy, func() {
+		actions = append(actions, modelDeleteButton("delete-"+id, "Hold to delete", 92, busy, func() {
 			setup.runLocal(s, w, id, "Deleting", nil)
 		}))
 	}
@@ -177,6 +179,11 @@ func (setup *speechSetup) localCard(s *state, w *gui.Window, id, label string, s
 }
 
 func modelButton(id, label string, width float32, disabled bool, click func()) gui.View {
+	return gui.Button(modelButtonConfig(id, label, width, disabled, click))
+}
+
+// Share the compact action style between immediate and hold buttons
+func modelButtonConfig(id, label string, width float32, disabled bool, click func()) gui.ButtonCfg {
 	control := sizedButtonConfig(id, label, width, 11, label == "Use", disabled, click)
 	control.Height, control.Radius = 30, gui.RadiusPx(3)
 	control.HAlign = gui.Some(gui.HAlignCenter)
@@ -192,7 +199,30 @@ func modelButton(id, label string, width float32, disabled bool, click func()) g
 		control.SizeBorder = gui.BorderPx(1)
 		control.Colors.Border, control.Colors.BorderFocus = elevated, accent
 	}
+	return control
+}
+
+// Require a deliberate hold before removing downloaded model files
+func modelDeleteButton(id, label string, width float32, disabled bool, click func()) gui.View {
+	control := modelButtonConfig(id, "Delete", width, disabled, click)
+	// A brief accidental click should leave the download intact
+	control.HoldDuration = 750 * time.Millisecond
+	control.A11YLabel = label
+	control.A11YDescription = "Deletes the downloaded model files"
+	control.Content = []gui.View{text(label, 11, red)}
 	return gui.Button(control)
+}
+
+var downloadDigits = glyph.FontFeatures{OpenTypeFeatures: []glyph.FontFeature{{Tag: "tnum", Value: 1}}}
+
+// Keep changing download digits the same width without restyling other statuses
+func speechStatusText(note string, color gui.Color, mode gui.TextMode) gui.View {
+	style := labelStyle(11, color)
+	// Only progress messages need tabular figures
+	if strings.HasPrefix(note, "Downloading ") {
+		style.Features = &downloadDigits
+	}
+	return gui.Text(gui.TextCfg{Text: note, TextStyle: style, Mode: mode})
 }
 
 func speechCard(label, note string, actions ...gui.View) gui.View {
@@ -204,7 +234,7 @@ func speechCard(label, note string, actions ...gui.View) gui.View {
 	content := []gui.View{row}
 	// Keep recovery messages below the actions so long errors do not crowd the buttons.
 	if note != "" {
-		content = append(content, wrapped(note, 11, muted))
+		content = append(content, speechStatusText(note, muted, gui.TextModeWrap))
 	}
 	return gui.Column(outlinedCard(card, gui.PadVH(8, 10), 4, content...))
 }
