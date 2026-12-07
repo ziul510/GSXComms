@@ -28,6 +28,13 @@
         "LICENSE"
       ]
     },
+    "github.com/coder/websocket": {
+      "version": "v1.8.15",
+      "license": "ISC",
+      "files": [
+        "LICENSE.txt"
+      ]
+    },
     "github.com/dlclark/regexp2/v2": {
       "version": "v2.13.2",
       "license": "MIT",
