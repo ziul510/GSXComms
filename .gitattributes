@@ -3,3 +3,4 @@
 *.png binary
 cmd/gsxspeech/c-api.h whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
 THIRD_PARTY_NOTICES whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
+Accents/LICENSE whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof

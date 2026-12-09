@@ -39,7 +39,7 @@ Terms: https://github.com/NeuralVox/OpenPhonemizer/blob/main/LICENSE
 Alternative: The Go executable implements number expansion independently. No LGPL number expansion package is used by the rewrite.
 
 Regional accent recordings generated with ElevenLabs on the free plan (elevenlabs.io) — CC-BY-NC-4.0
-Use: bundled regional crew voices; non-commercial use only, attribution to ElevenLabs (elevenlabs.io) required
+Use: bundled regional crew voices; Voice audio generated with ElevenLabs, elevenlabs.io; non-commercial use only, attribution to ElevenLabs (elevenlabs.io) required
 Source: https://elevenlabs.io/terms-of-use
 Terms: https://creativecommons.org/licenses/by-nc/4.0/
 
