@@ -162,7 +162,7 @@ func accentSetupView(ctx context.Context, archives, recordings string, prefs con
 		}
 		header := []gui.View{
 			bold("Accent Setup", 24, ink),
-			wrapped("Choose which regional voice packs to install. Recordings generated with ElevenLabs.", 14, muted),
+			wrapped("Choose which regional voice packs to install. Voice audio generated with ElevenLabs, elevenlabs.io.", 14, muted),
 			gui.Row(gui.ContainerCfg{Sizing: gui.FillFit, Padding: gui.NoPadding, SizeBorder: gui.NoBorder, Spacing: gui.SpacingPx(8), Content: []gui.View{
 				button("select-all", "Select All", 0, false, locked || len(available) == 0, func() {
 					for name := range available {
