@@ -71,7 +71,6 @@ jobs:
         with:
           name: GSXComms-${{ env.PACKAGE_TAG }}-x64
           path: |
-            dist/release/GSXComms-${{ env.PACKAGE_TAG }}.exe
             dist/release/GSXComms-${{ env.PACKAGE_TAG }}-x64.zip
             dist/release/GSXComms-${{ env.PACKAGE_TAG }}-x64.zip.sha256
           if-no-files-found: error
@@ -87,7 +86,6 @@ jobs:
         run: |
           # Allow a release workflow retry to replace incomplete uploads
           gh release upload --clobber -- "$env:RELEASE_TAG" `
-            "dist/release/GSXComms-$env:PACKAGE_TAG.exe" `
             "dist/release/GSXComms-$env:PACKAGE_TAG-x64.zip" `
             "dist/release/GSXComms-$env:PACKAGE_TAG-x64.zip.sha256"
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }

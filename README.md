@@ -4,7 +4,7 @@ GSXComms is a Windows app for controlling GSX ground services in Microsoft Fligh
 
 ## Get started
 
-1. Download `GSXComms-<version>-x64.zip` from [GitHub Releases](https://github.com/ziul510/GSXComms/releases), extract it to a writable folder, and run `GSXComms.exe`.
+1. Download `GSXComms-<version>-x64.zip` from [GitHub Releases](https://github.com/ziul510/GSXComms/releases), extract it to a writable folder, and run `GSXComms-<version>-x64.exe`.
 2. In **Accent Setup**, select at least one voice pack and click **Save**. Pick a **Fallback Accent** and click **Continue**. GSXComms uses an installed accent that matches the aircraft's location when available.
 3. Start a flight at an airport and wait for GSXComms to connect, or click **Connect**. Say the service you want to execute or the number of the action in the GSX menu. To type a choice, turn on **Enable keyboard typing** in **Settings**.
 
@@ -27,7 +27,7 @@ pwsh -File scripts/build.ps1 -PhonemizerDir build\phonemizer
 pwsh -File scripts/package.ps1
 ```
 
-Find `GSXComms-manual.exe`, `GSXComms-manual-x64.zip`, and its SHA-256 checksum in `dist/release`. You can also download them as an artifact after running the [Build Windows release workflow](.github/workflows/build.yml) manually. See the [verification matrix](docs/parity.md) for simulator test coverage.
+Find `GSXComms-manual-x64.zip` (containing `GSXComms-manual-x64.exe`) and its SHA-256 checksum in `dist/release`. You can also download them as an artifact after running the [Build Windows release workflow](.github/workflows/build.yml) manually. See the [verification matrix](docs/parity.md) for simulator test coverage.
 
 ## Special thanks
 A special thanks to:

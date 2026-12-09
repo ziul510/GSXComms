@@ -9,8 +9,7 @@ if ($Tag -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
 Set-Location (Join-Path $PSScriptRoot '..')
 $repo = $PWD.Path
 $release = New-Item -ItemType Directory -Path 'dist/release' -Force
-$exeName = "GSXComms-$Tag.exe"
-$exe = Join-Path $release.FullName $exeName
+$exeName = "GSXComms-$Tag-x64.exe"
 $zipName = "GSXComms-$Tag-x64.zip"
 $zip = Join-Path $release.FullName $zipName
 $partial = "$zip.partial"
@@ -37,13 +36,14 @@ try {
     try {
         foreach ($file in $files) {
             $name = [IO.Path]::GetRelativePath($repo, $file.FullName).Replace('\', '/') -creplace '^build/', ''
+            # The main executable carries the tag inside the package
+            if ($name -ceq 'GSXComms.exe') { $name = $exeName }
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $name)
         }
     } finally { $archive.Dispose() }
 } finally { $stream.Dispose() }
 
 Move-Item -LiteralPath $partial -Destination $zip -Force
-Copy-Item -LiteralPath 'build/GSXComms.exe' -Destination $exe -Force
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$zip.sha256", "$hash  $zipName" + [char]10, [Text.UTF8Encoding]::new($false))
-Get-Item -LiteralPath $exe, $zip, "$zip.sha256"
+Get-Item -LiteralPath $zip, "$zip.sha256"
