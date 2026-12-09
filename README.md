@@ -34,6 +34,13 @@ A special thanks to:
 - Aviationist101, for providing me with the icon for the app
 - ilanoboy, for helping me with testing on earlier versions
 
-## License
+## Licensing
 
-Copyright 2026 ziul510. GSXComms code is licensed under [Apache 2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES) for component licenses.
+Copyright 2026 ziul510.
+
+- **Code:** the GSXComms source code is licensed under the [Apache License 2.0](LICENSE).
+- **Voice packs:** the regional accent packs in [`Accents/`](Accents/README.md) are not covered by Apache-2.0. They are licensed under [CC BY-NC 4.0](Accents/LICENSE). Voice audio generated with ElevenLabs, elevenlabs.io — the recordings were generated on ElevenLabs' free plan, so they may only be used non-commercially and must be attributed to ElevenLabs.
+
+Because the voice packs ship with the app, **GSXComms must not be used commercially while they are included**. To use the code commercially, remove or replace the voice packs in `Accents/` first.
+
+See [third-party notices](THIRD_PARTY_NOTICES) for component licenses.

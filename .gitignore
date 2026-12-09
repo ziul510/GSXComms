@@ -46,6 +46,8 @@ coverage.out
 logs/
 /Accents/*
 !/Accents/*.zip
+!/Accents/LICENSE
+!/Accents/README.md
 /models/
 
 # Local databases and dumps
