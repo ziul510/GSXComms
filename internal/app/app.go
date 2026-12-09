@@ -106,6 +106,8 @@ type state struct {
 	highlights                                       []menuHighlight
 	vocabulary                                       commands.Loader
 	settingsOpen, accentOpen, hotfixOpen             bool
+	settingsKeyboard                                 atomic.Pointer[settingsKeyboardTarget]
+	pttSpaceSuppressed                               bool
 	binding                                          func(config.Binding)
 	hidPaths                                         map[string][]string
 	heldHIDPath                                      string

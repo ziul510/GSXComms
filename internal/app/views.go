@@ -18,6 +18,8 @@ import (
 const (
 	controlTextSize  = 14
 	settingsTextSize = 12
+	settingsScrollID = "settings-scroll"
+	settingsTitle    = "Settings"
 )
 
 // Use the Windows UI font for app labels and controls
@@ -128,7 +130,7 @@ func mainView(w *gui.Window) gui.View {
 	body := []gui.View{gui.Row(gui.ContainerCfg{
 		Sizing: gui.FillFixed, Height: 48, Color: card, ColorBorder: elevated, Radius: gui.RadiusPx(6),
 		Padding: gui.PadVH(0, 11), SizeBorder: gui.BorderPx(1), VAlign: gui.VAlignMiddle, Spacing: gui.SpacingPx(6),
-		Content: []gui.View{bold("PTT", 13, ink), bold(pttStatus, 13, pttColor), spacer(), text(binding, 11, bindingColor)},
+		Content: []gui.View{bold("PTT", 13, ink), bold(pttStatus, 13, pttColor), spacer(), speechStatusText(binding, bindingColor, gui.TextModeSingleLine)},
 	})}
 	// Only show the command field when typed input is enabled
 	if config.Get[bool](s.cfg, "enable_keyboard_input") {
@@ -331,9 +333,8 @@ type fullWidthTooltip struct{ gui.View }
 
 func (v fullWidthTooltip) GenerateLayout(w *gui.Window) gui.Layout {
 	layout := gui.GenerateViewLayout(v.View, w)
-	// Make the tooltip wrapper fill the row without inset so its control aligns with neighboring fields.
+	// Keep the tooltip control as wide as its neighboring fields
 	layout.Shape.Sizing = gui.FillFit
-	layout.Shape.Padding = gui.NoPadding
 	return layout
 }
 
@@ -414,7 +415,7 @@ func (s *state) save(next config.Values, then func(error)) {
 func (s *state) openSettings() {
 	// Focus the existing dialog so two settings drafts cannot compete.
 	if s.settingsOpen {
-		focusWindow("Settings")
+		focusWindow(settingsTitle)
 		return
 	}
 	s.settingsOpen = true
@@ -446,6 +447,7 @@ func (s *state) openSettings() {
 	closeSettings := func() {
 		if !closed {
 			closed = true
+			s.settingsKeyboard.Store(nil)
 			if setup.cancel != nil {
 				setup.cancel()
 			}
@@ -464,6 +466,7 @@ func (s *state) openSettings() {
 		}
 	}
 	var inputs, outputs []audioDevice
+	wheel := make(map[string]sliderWheel)
 	help := map[string]string{
 		"enable_menu_matching":             "Use GSX menu labels to correct and match unrecognized commands.",
 		"mute_gsx_audio_during_crew_voice": "Mute Couatl while GSXComms speaks or sends a service command.",
@@ -567,14 +570,35 @@ func (s *state) openSettings() {
 				Size: 4, ThumbSize: 16, SizeBorder: gui.NoBorder, Radius: gui.NoRadius,
 				Padding: gui.NoPadding, Color: bg, ColorLeft: accent, ColorThumb: ink,
 				OnChange: func(v float32, ctx gui.EventCtx) {
+					ctx.Consume()
+					current := float32(config.Get[float64](draft, key))
+					e := ctx.Event
+					wheelEvent := e != nil && e.Type == gui.EventMouseScroll
+					// Win32 reports fractional wheel ticks as ordinary scroll events
+					if wheelEvent && !e.ScrollPrecise {
+						acc := wheel[key]
+						detents := acc.add(ctx.Window.Now(), e.ScrollY, win32WheelLines())
+						wheel[key] = acc
+						// Wait for a full notch so small packets cannot change the draft
+						if detents == 0 {
+							return
+						}
+						v = min(max(current+float32(detents)*step, minv), maxv)
+					} else {
+						// Direct input starts a new adjustment
+						delete(wheel, key)
+					}
 					// The capture limit is read back from settings as an integer
 					if step == 1 {
 						draft.Put(key, int(v))
 					} else {
 						draft.Put(key, v)
 					}
-					ctx.Consume()
 					ctx.Window.InvalidateLayout()
+					// Refresh after leaving a limit so an immediate reversal can reach the slider
+					if wheelEvent && v != current && (current == minv || current == maxv) {
+						ctx.Window.Update()
+					}
 				},
 			})
 			value := fmt.Sprintf("%.0f%%", config.Get[float64](draft, key)*100)
@@ -709,14 +733,12 @@ func (s *state) openSettings() {
 			}))
 		}
 		if note := setup.local["kokoro"].message; note != "" {
-			body = append(body, wrapped(note, 11, muted))
+			body = append(body, speechStatusText(note, muted, gui.TextModeWrap))
 		}
 		readerStatus := setup.local["kokoro"]
 		// Offer deletion for partial model files even though they cannot be used for speech.
-		if readerStatus.cached && !readerStatus.ready {
-			body = append(body, modelButton("delete-kokoro", "Delete menu reader model", 180, saving || setup.running != "" || readerSaving, func() {
-				setup.runLocal(s, w, "kokoro", "Deleting", nil)
-			}))
+		if setup.canDeleteModel(s, "kokoro") {
+			body = append(body, setup.modelDeleteButton(s, w, "kokoro", "menu reader", "Hold to delete menu reader model", saving || setup.running != "" || readerSaving))
 		}
 		// Offer a separate repair action if readout is enabled but its model is missing.
 		if readerEnabled && !readerStatus.ready && !readerDownloading {
@@ -776,7 +798,7 @@ func (s *state) openSettings() {
 			Content: []gui.View{
 				gap(1, 16), labelRow(bold("Settings", 18, ink), 28), gap(1, 12),
 				gui.Column(gui.ContainerCfg{
-					ID: "settings-scroll", Sizing: gui.FillFill, Scrollable: true, ScrollMode: gui.ScrollVerticalOnly, ScrollbarCfgY: &slimScrollbar,
+					ID: settingsScrollID, Sizing: gui.FillFill, Scrollable: true, ScrollMode: gui.ScrollVerticalOnly, ScrollbarCfgY: &slimScrollbar,
 					Padding: scrollPadding, Spacing: gui.SpacingPx(16), SizeBorder: gui.NoBorder, Content: body,
 				}),
 				gap(1, 8),
@@ -793,8 +815,11 @@ func (s *state) openSettings() {
 		})
 	}
 	message = "Changes applied on save"
-	closeWindow = s.dialog(gui.WindowCfg{Title: "Settings", Width: 520, Height: 820, MinWidth: 480, MinHeight: 680,
-		OnInit: func(*gui.Window) { focusWindow("Settings") }}, busy, closeSettings, view)
+	closeWindow = s.dialog(gui.WindowCfg{Title: settingsTitle, Width: 520, Height: 820, MinWidth: 480, MinHeight: 680,
+		OnInit: func(w *gui.Window) {
+			s.settingsKeyboard.Store(&settingsKeyboardTarget{window: w, hwnd: windowByTitle(settingsTitle)})
+			focusWindow(settingsTitle)
+		}}, busy, closeSettings, view)
 	go func() {
 		// Enumerating audio devices can block, so open Settings with its defaults first
 		in, out := audioDevices(true), audioDevices(false)
