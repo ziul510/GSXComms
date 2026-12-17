@@ -19,13 +19,13 @@ var (
 )
 
 // IsFuelQuantity identifies a fuel prompt by its title and percentage choices
-func (m Menu) IsFuelQuantity() bool {
-	if !fuelTitle.MatchString(m.Title) {
+func (m RemoteMenu) IsFuelQuantity() bool {
+	if !m.Visible || !fuelTitle.MatchString(m.Title) {
 		return false
 	}
 	// A service or operator menu can mention fuel without offering quantities
-	for _, option := range m.Options {
-		if fuelPercent.MatchString(normalizeFuelText(option)) {
+	for _, entry := range m.Entries {
+		if fuelPercent.MatchString(normalizeFuelText(entry.Text)) {
 			return true
 		}
 	}
@@ -40,15 +40,17 @@ func normalizeFuelText(text string) string {
 }
 
 // FuelChoice resolves a slot, percentage, or exact label on a fuel prompt
-func (m Menu) FuelChoice(text string) int {
+func (m RemoteMenu) FuelChoice(text string) int {
 	// Bare single digits and number words refer to slots, as in the GSX panel
 	index, numbered := commands.Number(text)
 	if !numbered {
 		index, numbered = commands.ExplicitNumber(text)
 	}
 	if numbered {
-		if index >= 0 && index < len(m.Options) {
-			return index
+		for _, entry := range m.Entries {
+			if entry.Index == index && !entry.Disabled {
+				return index
+			}
 		}
 		return -1
 	}
@@ -57,8 +59,8 @@ func (m Menu) FuelChoice(text string) int {
 	percent := percentInput.FindStringSubmatch(text)
 	label := strings.Join(commands.Tokens(text), " ")
 	index = -1
-	for i, option := range m.Options {
-		option = normalizeFuelText(option)
+	for _, entry := range m.Entries {
+		option := normalizeFuelText(entry.Text)
 		match := label == strings.Join(commands.Tokens(option), " ")
 		// Match only complete percentages so a partial value cannot select a row
 		if percent != nil {
@@ -70,8 +72,13 @@ func (m Menu) FuelChoice(text string) int {
 			if index >= 0 {
 				return -1
 			}
-			index = i
+			index = entry.Index
 		}
 	}
-	return index
+	for _, entry := range m.Entries {
+		if entry.Index == index && !entry.Disabled {
+			return index
+		}
+	}
+	return -1
 }

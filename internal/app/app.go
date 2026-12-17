@@ -11,7 +11,6 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +50,7 @@ type state struct {
 	clipCache                                        []cachedClip
 	audioMu                                          sync.Mutex
 	audioCancel                                      context.CancelFunc
+	audioServiceCancel                               context.CancelFunc
 	crewMute                                         crewMute
 	saves                                            chan *saveRequest
 	pendingSave                                      *saveRequest
@@ -84,32 +84,31 @@ type state struct {
 	icon                                             []byte
 	ctx                                              context.Context
 	cancel                                           context.CancelFunc
-	jobs                                             chan func(context.Context, *gsx.Session)
+	remote                                           couatlCommands
+	jobs, answers                                    chan remoteJob
+	presetWaiting                                    atomic.Bool
+	actions                                          menuActions
 	done                                             chan struct{}
 	lines                                            []string
 	input                                            string
 	ptt                                              string
 	connected, ready, busy, overlay                  bool
-	menu                                             gsx.Menu
-	menuCache                                        atomic.Pointer[sessionMenuCache]
-	menuRefreshAfter                                 time.Time // UI thread only
-	menuWatch                                        bool      // owned by the simulator loop
-	menuOpened                                       bool      // the overlay acquired remote control
-	menuActivity                                     time.Time
-	operatorCloseAt                                  time.Time // owned by the simulator loop
+	live                                             gsx.RemoteSnapshot
+	promptText                                       string
+	promptSent                                       uint64
 	lastConnect                                      time.Time
-	servicesMu                                       sync.Mutex
-	services                                         map[string]bool
+	serviceCrew                                      serviceCrew
+	telemetryOnline                                  atomic.Bool
 	groundSpeed                                      atomic.Pointer[speedReading]
 	pttAltitude                                      atomic.Pointer[float64]
 	policy                                           atomic.Pointer[transmissionPolicy]
-	highlights                                       []menuHighlight
-	vocabulary                                       commands.Loader
-	settingsOpen, accentOpen, hotfixOpen             bool
-	binding                                          func(config.Binding)
-	hidPaths                                         map[string][]string
-	heldHIDPath                                      string
-	heldHIDButton                                    int
+
+	vocabulary               commands.Loader
+	settingsOpen, accentOpen bool
+	binding                  func(config.Binding)
+	hidPaths                 map[string][]string
+	heldHIDPath              string
+	heldHIDButton            int
 }
 
 func Run(dir string) {
@@ -131,10 +130,10 @@ func Run(dir string) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := &state{dir: dir, cfg: settings, icon: icon, host: gui.NewApp(), ctx: ctx, cancel: cancel, jobs: make(chan func(context.Context, *gsx.Session), 16), done: make(chan struct{}), ptt: "Idle"}
+	remote := gsx.NewRemote()
+	s := &state{remote: remote, dir: dir, cfg: settings, icon: icon, host: gui.NewApp(), ctx: ctx, cancel: cancel, jobs: make(chan remoteJob, 16), answers: make(chan remoteJob, 16), done: make(chan struct{}), ptt: "Idle"}
 	s.accentsDir = archives
 	s.crewVoice = []string{"female", "male"}[rand.IntN(2)]
-	s.services = make(map[string]bool)
 	// Use separate native workers for input transcription and menu readout
 	s.recognizer = speech.NewWorker("sherpa")
 	s.speechAttempted = make(map[string]bool)
@@ -178,7 +177,7 @@ func Run(dir string) {
 			s.main = w
 			w.SetView(mainView)
 			// Start background work after the main window can accept UI callbacks
-			go s.simulator()
+			go s.simulator(remote)
 			s.prepareSpeech(true, false)
 			s.configureTray()
 			s.setTopmost()
@@ -220,7 +219,7 @@ func Run(dir string) {
 	s.crewMute.Lock()
 	s.crewMute.stop()
 	s.crewMute.Unlock()
-	// The simulator loop may still be closing a menu it owns
+	// The Couatl worker may still be closing its own unchanged page
 	if s.main != nil {
 		select {
 		case <-s.done:
@@ -360,9 +359,13 @@ func (s *state) log(sender, message string) {
 	if len(s.lines) > 1000 {
 		s.lines = s.lines[len(s.lines)-1000:]
 	}
-	if s.main != nil {
+	if s.main != nil && !s.overlay && s.live.Prompt == nil {
 		// Scroll after the UI has a chance to lay out the appended text
-		s.main.QueueCommand(func(w *gui.Window) { w.ScrollVerticalToPct("conversation", 1) })
+		s.main.QueueCommand(func(w *gui.Window) {
+			if !s.overlay && s.live.Prompt == nil {
+				w.ScrollVerticalToPct("conversation", 1)
+			}
+		})
 	}
 }
 
@@ -376,207 +379,42 @@ func (s *state) async(f func()) {
 	})
 }
 
-// Keep the UI responsive when the simulator can't drain the command queue
-func (s *state) addJob(action func(context.Context, *gsx.Session)) bool {
-	select {
-	case s.jobs <- action:
-		return true
-	default:
-		const message = "The GSX command queue is busy"
-		s.log("SYS", message)
-		if s.main != nil {
-			s.main.Toast(gui.ToastCfg{Title: message})
-		}
-		s.traceLevel("WARN", "GSX", "Command rejected because the queue is full")
-		return false
-	}
-}
-
-type menuHighlight struct {
-	page  gsx.Menu
-	index int
-	until time.Time
-}
-
-// One lane owns all menu operations and decisions about remote control
-func (s *state) simulator() {
-	defer close(s.done)
-	session := gsx.New(nil, gsx.Panel())
-	defer session.Close()
-	readMenu := s.observeMenuReads(session)
-	ticker := time.NewTicker(600 * time.Millisecond)
-	defer ticker.Stop()
-	var lastMenu gsx.Menu
-	var lastReopen time.Time
-	var pollDone chan struct{}
-	pollCtx, stopPoll := context.WithCancel(s.ctx)
+// Poll flight telemetry independently of the Couatl connection
+func (s *state) pollSimulator(ctx context.Context, sim telemetry) {
 	defer func() {
-		// Wait for telemetry to stop using the transport before closing the session.
-		stopPoll()
-		if pollDone != nil {
-			<-pollDone
-		}
-	}()
-	session.OnReadError = func(err error) {
-		s.traceFailure("GSX", "Could not read the panel menu", err)
-		s.async(func() { s.log("GSX", "Could not read panel menu") })
-	}
-	session.OnChoice = func(page gsx.Menu, index int) {
-		s.trace("GSX", fmt.Sprintf("Selected slot %d of %d", index+1, len(page.Options)))
-		s.menuActivity = time.Now()
-		// A new explicit choice supersedes an earlier automatic close
-		s.operatorCloseAt = time.Time{}
-		// The choice can open another prompt, so hiding the overlay should leave it alone.
-		s.menuOpened = false
-		cache := s.menuCache.Load()
-		s.rememberMenu(cache, page, s.menuActivity, true)
-		s.async(func() {
-			// Only add a highlight if the overlay is still open when the callback runs.
-			if !s.overlay || cache == nil || s.menuCache.Load() != cache {
-				return
-			}
-			s.highlights = append(s.highlights, menuHighlight{page, index, time.Now().Add(time.Second)})
-			time.AfterFunc(time.Second, func() {
-				s.async(func() {
-					s.highlights = slices.DeleteFunc(s.highlights, func(h menuHighlight) bool {
-						return !time.Now().Before(h.until)
-					})
-				})
-			})
-		})
-	}
-	retirePoll := func() {
-		select {
-		case <-pollDone:
-			_ = session.Close()
-			pollDone = nil
-			s.location.Store(nil)
-			lastMenu, lastReopen, s.menuActivity = gsx.Menu{}, time.Time{}, time.Time{}
-			s.operatorCloseAt = time.Time{}
-			s.menuWatch, s.menuOpened = false, false
-			s.resetServices()
-		default:
-		}
-	}
-	for {
-		retirePoll()
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-pollDone:
-			continue
-		case job := <-s.jobs:
-			// A reconnect can arrive after the outer poll check
-			retirePoll()
-			ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
-			if ctx.Err() == nil {
-				job(ctx, session)
-			}
-			cancel()
-			// Start telemetry once per connected session after the menu loop has established it.
-			if session.Connected() && pollDone == nil {
-				pollDone = make(chan struct{})
-				cache := &sessionMenuCache{}
-				s.menuCache.Store(cache)
-				go s.pollSimulator(pollCtx, session.Sim, cache, pollDone)
-			}
-		case <-ticker.C:
-			if !session.Connected() {
-				s.async(s.retryConnection)
-				continue
-			}
-			if session.RemoteActive() || !s.operatorCloseAt.IsZero() {
-				// Idle polls only count as interaction when GSX supplies a changed page.
-				cache := s.menuCache.Load()
-				menu := readMenu()
-				now := time.Now()
-				s.rememberMenu(cache, menu, now, false)
-				if len(menu.Options) > 0 && !menu.Same(lastMenu) {
-					lastMenu, s.menuActivity = menu, now
-				}
-				if s.handleOperatorMenuTimeout(session, menu, now) || !session.RemoteActive() {
-					continue
-				}
-				switch {
-				// Idle cleanup would close a fuel prompt while the pilot is deciding
-				case time.Since(s.menuActivity) >= idleMenuTimeout && !menu.IsFuelQuantity():
-					s.releaseIdleMenu(session)
-				case s.menuOpened && len(menu.Options) == 0 && time.Since(lastReopen) >= 2*time.Second:
-					lastReopen = time.Now()
-					ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
-					if err := session.Open(ctx); err == nil {
-						session.ReadMenu()
-					}
-					cancel()
-				}
-			}
-		}
-	}
-}
-
-// Telemetry shares the transport one exchange at a time, independently of preset timing
-func (s *state) pollSimulator(ctx context.Context, sim gsx.Transport, cache *sessionMenuCache, done chan struct{}) {
-	lost := false
-	defer func() {
+		s.telemetryOnline.Store(false)
 		s.groundSpeed.Store(nil)
 		s.pttAltitude.Store(nil)
-		if lost {
-			// Detach immediately because a command may still be reading the old session.
-			s.menuCache.CompareAndSwap(cache, nil)
+		s.location.Store(nil)
+		_ = sim.Close()
+		if ctx.Err() == nil {
 			s.async(func() {
-				s.connected, s.ready, s.overlay = false, false, false
-				s.menu, s.highlights, s.menuRefreshAfter = gsx.Menu{}, nil, time.Time{}
+				s.connected = false
 				s.log("SYS", "Disconnected from SimConnect")
 				if s.debugEnabled.Load() {
 					go s.traceLocation(s.cfg, nil)
 				}
 			})
 		}
-		close(done)
 	}()
-	session := gsx.New(sim, "")
 	ticker := time.NewTicker(600 * time.Millisecond)
 	defer ticker.Stop()
 	var lastGeoPoll time.Time
 	var geoLat, geoLon float64
 	var high, fast bool
-	var lastReadiness string
 	var hadSpeed, speedAvailable bool
-	failed := 0
 	for ctx.Err() == nil {
-		// Let an in-progress status exchange finish during shutdown so it can release the shared transport.
-		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
-		ready, speed, err := session.Status(statusCtx)
+		statusCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		speed, err := sim.GroundSpeed(statusCtx)
 		cancel()
-		if ctx.Err() != nil {
+		if errors.Is(err, gsx.ErrSimDisconnected) {
+			s.traceFailure("SIM", "SimConnect telemetry disconnected", err)
 			return
 		}
 		if err == nil {
 			s.groundSpeed.Store(&speedReading{speed, time.Now()})
 		} else {
 			s.groundSpeed.Store(nil)
-		}
-		// A missing speed blocks transmission without counting as a lost SimConnect reply.
-		if err != nil && !errors.Is(err, gsx.ErrSpeedUnavailable) {
-			failed++
-		} else {
-			failed = 0
-		}
-		if failed >= 3 || errors.Is(err, gsx.ErrDisconnected) {
-			s.traceFailure("SIM", fmt.Sprintf("Connection lost after %d consecutive status failures", max(1, failed)), err)
-			lost = true
-			return
-		}
-		// Report changes without logging each telemetry poll
-		readiness := "GSX readiness unavailable"
-		if ready {
-			readiness = "GSX is ready"
-		} else if err == nil || errors.Is(err, gsx.ErrSpeedUnavailable) {
-			readiness = "Waiting for GSX/Couatl to start"
-		}
-		if readiness != lastReadiness {
-			s.trace("SIM", readiness)
-			lastReadiness = readiness
 		}
 		if available := err == nil; !hadSpeed || available != speedAvailable {
 			if available {
@@ -586,10 +424,10 @@ func (s *state) pollSimulator(ctx context.Context, sim gsx.Transport, cache *ses
 			}
 			hadSpeed, speedAvailable = true, available
 		}
-		altCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 420*time.Millisecond)
-		altitude, altErr := session.Altitude(altCtx)
+		altCtx, stop := context.WithTimeout(ctx, 420*time.Millisecond)
+		altitude, altErr := sim.Altitude(altCtx)
 		stop()
-		if ctx.Err() != nil {
+		if errors.Is(altErr, gsx.ErrSimDisconnected) {
 			return
 		}
 		recovered, descended := err == nil && fast && speed <= 50, altErr == nil && high && altitude <= 10000
@@ -606,28 +444,29 @@ func (s *state) pollSimulator(ctx context.Context, sim gsx.Transport, cache *ses
 		} else {
 			s.pttAltitude.Store(nil)
 		}
-		// Redraw after both flight readings have been updated
-		s.async(func() { s.ready = ready })
+		s.async(func() {
+			if recovered || descended {
+				s.randomizeVoice()
+				s.log("SYS", "Crew refreshed")
+			}
+		})
 		if recovered || descended {
-			// The next ground interaction starts with fresh service state and local voices
-			s.resetServices()
 			lastGeoPoll = time.Time{}
 			s.location.Store(nil)
-			s.async(func() {
-				s.randomizeVoice()
-				s.log("SYS", "Ground service state reset. Crew refreshed")
-			})
 		}
 		interval, movement := 5*time.Second, 0.001
-		// A local crew changes less often in flight than it does while taxiing
+		// A local crew changes less often in flight than while taxiing
 		if altitude > 3000 || speed > 80 {
 			interval, movement = 30*time.Second, 0.02
 		}
 		if time.Since(lastGeoPoll) >= interval {
 			lastGeoPoll = time.Now()
-			geoCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 850*time.Millisecond)
-			lat, lon, err := session.Location(geoCtx)
+			geoCtx, stop := context.WithTimeout(ctx, 850*time.Millisecond)
+			lat, lon, err := sim.Location(geoCtx)
 			stop()
+			if errors.Is(err, gsx.ErrSimDisconnected) {
+				return
+			}
 			if err == nil && (s.location.Load() == nil || math.Abs(lat-geoLat) > movement || math.Abs(lon-geoLon) > movement) {
 				if pos, err := geo.Nearest(lat, lon); err == nil {
 					geoLat, geoLon = lat, lon
@@ -638,13 +477,19 @@ func (s *state) pollSimulator(ctx context.Context, sim gsx.Transport, cache *ses
 				}
 			}
 		}
-
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+type telemetry interface {
+	GroundSpeed(context.Context) (float64, error)
+	Altitude(context.Context) (float64, error)
+	Location(context.Context) (float64, float64, error)
+	Close() error
 }
 
 // Manual and automatic attempts share the same cooldown
@@ -654,71 +499,32 @@ func (s *state) retryConnection() {
 	}
 }
 
+// Connect the flight telemetry helper without interrupting Couatl jobs
 func (s *state) toggleConnect() {
-	// Ignore another connect click until the queued operation has finished
 	if s.busy || s.connected {
 		return
 	}
 	s.lastConnect = time.Now()
-	// Only show the connecting state if the job was accepted
-	s.busy = s.addJob(func(ctx context.Context, session *gsx.Session) {
+	s.busy = true
+	go func() {
 		start := time.Now()
 		s.trace("SIM", "Connecting to SimConnect")
-		sim, err := gsx.Connect(ctx)
+		sim, err := gsx.ConnectTelemetry(s.ctx)
 		elapsed := time.Since(start).Round(time.Millisecond)
 		if err != nil {
 			s.traceFailure("SIM", fmt.Sprintf("SimConnect handshake failed after %s", elapsed), err)
 			s.async(func() { s.busy = false; s.log("ERR", err.Error()) })
 			return
 		}
-		// A successful SimConnect handshake and GSX startup are separate states
-		session.Sim = sim
+		s.telemetryOnline.Store(true)
 		s.trace("SIM", fmt.Sprintf("SimConnect handshake completed in %s", elapsed))
 		s.async(func() {
 			s.busy = false
 			s.connected = true
 			s.log("SYS", "Connected to SimConnect")
 		})
-	})
-}
-
-// selectNumber runs on the simulator loop so it can reacquire the same page after idle release
-func (s *state) selectNumber(ctx context.Context, session *gsx.Session, page gsx.Menu, index int, prefs config.Values) {
-	if !s.menuWatch {
-		return
-	}
-	if index < 0 || index >= len(page.Options) {
-		s.traceLevel("WARN", "GSX", fmt.Sprintf("Menu slot %d unavailable on a page with %d options", index+1, len(page.Options)))
-		s.async(func() {
-			s.log("SYS", fmt.Sprintf("GSX menu has no item %d", index+1))
-			s.cue(prefs, "error", "", true)
-		})
-		return
-	}
-	s.menuActivity = time.Now()
-	current := session.ReadMenu()
-	var err error
-	if !session.RemoteActive() || len(current.Options) == 0 {
-		_, err = session.OpenMenuPage(ctx)
-	}
-	if err == nil {
-		// Select against the page the user saw because reopening can return different choices.
-		err = session.ChooseOn(ctx, page, index)
-		if err != nil {
-			session.ReadMenu()
-		}
-	}
-	if err != nil {
-		s.traceFailure("GSX", fmt.Sprintf("Menu slot %d selection failed", index+1), err)
-	}
-	s.async(func() {
-		if err != nil {
-			s.log("GSX", err.Error())
-			s.cue(prefs, "error", "", true)
-			return
-		}
-		s.log("GSX", fmt.Sprintf("Menu item %d selected by number", index+1))
-	})
+		s.pollSimulator(s.ctx, sim)
+	}()
 }
 
 const speedFreshness = 2 * time.Second
@@ -770,290 +576,4 @@ func (s *state) loadVocabulary() commands.Vocabulary {
 		})
 	}
 	return vocab
-}
-
-func (s *state) submit(input string) {
-	s.submitCommand(input, false)
-}
-
-func (s *state) submitCommand(input string, localSpeech bool) {
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return
-	}
-	// Snapshot window state before handing the request to the simulator loop
-	prefs := s.cfg.Copy()
-	page, overlay := s.menu, s.overlay
-	s.publishTransmissionPolicy()
-	fail := func(reason string) {
-		s.async(func() {
-			s.log("CMD", input)
-			s.log("SYS", reason)
-			s.cue(prefs, "error", "", true)
-		})
-	}
-	s.addJob(func(ctx context.Context, session *gsx.Session) {
-		words := s.loadVocabulary()
-		raw := strings.ToLower(input)
-		text := raw
-		// Keep the original transcript available for user-defined codewords
-		if localSpeech {
-			text = commands.CorrectLocalTranscript(text)
-		}
-		text = words.Normalize(text)
-		// Typed readouts need the simulator and Kokoro, but never require a recognizer
-		if readoutMatches(prefs, text, raw) {
-			s.trace("CMD", "Routed command to menu readout")
-			s.async(func() { s.log("CMD", "GSX menu readout requested") })
-			s.sayMenu(ctx, session, prefs, nil)
-			return
-		}
-		gate := func() error {
-			policy := s.policy.Load()
-			if !session.Connected() && !policy.simulation {
-				s.traceLevel("WARN", "CMD", "Command blocked: SimConnect disconnected")
-				return gsx.ErrDisconnected
-			}
-			if blocked := s.speedBlock(policy.simulation, policy.ignoreSpeed); blocked != "" {
-				s.traceLevel("WARN", "CMD", "Command blocked: "+blocked)
-				return errors.New(blocked)
-			}
-			if !policy.speechReady {
-				s.traceLevel("WARN", "CMD", "Command blocked: speech recognition unavailable or loading")
-				return errors.New("Speech recognition is unavailable or still loading")
-			}
-			return nil
-		}
-		if err := gate(); err != nil {
-			fail(err.Error())
-			return
-		}
-		// Recheck live speed and speech readiness before writing a menu choice.
-		session.BeforeChoice = gate
-		// Start the mute on every sent selection, including each preset service.
-		session.AfterSelection = func() {
-			_, release := s.muteCrew(s.ctx, prefs, 20*time.Second)
-			release()
-		}
-		// Clear callbacks before the session runs another kind of job.
-		defer func() {
-			session.BeforeChoice = nil
-			session.AfterSelection = nil
-		}()
-		idx, numbered := commands.Number(text)
-		explicitIndex, explicitNumber := commands.ExplicitNumber(text)
-		action := words.Route(text, raw, config.Get[[]config.Preset](prefs, "presets"), config.Get[bool](prefs, "enable_menu_matching"))
-		// A pending fuel prompt has its own choices, including in the native GSX panel
-		if session.Connected() && (!slices.Contains([]string{"preset", "ambiguous", "greeting"}, action.Kind) || numbered && overlay) {
-			live := session.ReadMenu()
-			if live.IsFuelQuantity() {
-				spoken := raw
-				if numbered || explicitNumber {
-					spoken = text
-				}
-				index := live.FuelChoice(spoken)
-				err := gsx.ErrNoMenuMatch
-				switch {
-				// A numbered command still refers to the rows shown in the app overlay
-				case (numbered || explicitNumber) && overlay && len(page.Options) > 0 && !page.Same(live):
-					err = gsx.ErrMenuChanged
-				case index >= 0:
-					s.menuActivity = time.Now()
-					// Reopening or pulsing remote control can dismiss the GSX prompt
-					err = session.ChooseOn(ctx, live, index)
-				}
-				if err != nil {
-					s.traceFailure("GSX", "Fuel quantity selection failed", err)
-					fail(err.Error())
-				} else {
-					s.async(func() {
-						s.log("CMD", input)
-						s.log("GSX", fmt.Sprintf("Fuel option %q selected", live.Options[index]))
-					})
-				}
-				return
-			}
-		}
-		if numbered && overlay {
-			s.async(func() { s.log("CMD", input) })
-			s.selectNumber(ctx, session, page, idx, prefs)
-			return
-		}
-		s.menuActivity = time.Now()
-		log := func(sender, msg string) { s.async(func() { s.log(sender, msg) }) }
-		s.trace("CMD", fmt.Sprintf("Route=%s, services=%d", action.Kind, len(action.Services)))
-		// Select a visible slot by number even with Broader Mode disabled
-		if overlay && explicitNumber && explicitIndex >= 0 && action.Kind != "preset" {
-			log("CMD", input)
-			s.selectNumber(ctx, session, page, explicitIndex, prefs)
-			return
-		}
-		corrected := false
-		// Apply menu correction only after routing known commands
-		if action.Kind == "menu" && !explicitNumber && session.Connected() {
-			page := session.ReadMenu()
-			opened := len(page.Options) == 0
-			if opened {
-				page, _ = session.OpenMenuPage(ctx)
-			}
-			if text2, _ := commands.CorrectMenu(text, page.Options); text2 != "" {
-				log("CMD", fmt.Sprintf("%s → %s", text, text2))
-				text = text2
-				corrected = true
-				s.trace("CMD", "Matched command to an option on the current menu")
-			}
-			if err := gate(); err != nil {
-				if opened && session.RemoteActive() {
-					_ = session.Release(ctx)
-				}
-				fail(err.Error())
-				return
-			}
-			if !corrected && opened && session.RemoteActive() {
-				_ = session.Release(ctx)
-			}
-		}
-		if !corrected {
-			log("CMD", input)
-		}
-		auto := config.Get[bool](prefs, "auto_select_operator")
-		queuedReadouts := 0
-		execute := func(service string) (completed, playErrorCue bool) {
-			// Each preset service gets its own deadline even if earlier ones ran long
-			serviceCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
-			defer cancel()
-			if err := gate(); err != nil {
-				log("SYS", err.Error())
-				return false, true
-			}
-			if action.Kind == "preset" && service == config.ReadMenuAction {
-				return config.Get[bool](prefs, config.MenuReadoutSetting) && s.sayMenu(serviceCtx, session, prefs, func() {
-					queuedReadouts++
-				}), false
-			}
-			// A new menu command starts its own idle timeout
-			s.operatorCloseAt = time.Time{}
-			start := time.Now()
-			keywords := words.Keywords(service)
-			customText, custom := strings.CutPrefix(service, config.CustomServicePrefix)
-			// Use the service matcher for literal custom text, including Additional Services
-			if custom {
-				keywords = nil
-				if customText = strings.TrimSpace(customText); customText != "" {
-					keywords = []string{customText}
-				}
-			}
-			// Track the click per step so later preset services keep their normal cues
-			var autoSelectedAt time.Time
-			session.OnAutoSelection = func(label string) {
-				autoSelectedAt = time.Now()
-				at := autoSelectedAt.Format("2006-01-02 15:04:05.000")
-				message := fmt.Sprintf("Auto-selected menu option %q", label)
-				s.trace("GSX", message)
-				log("GSX", at+"  "+message)
-			}
-			selected, err := session.Execute(serviceCtx, text, service, keywords, auto)
-			session.OnAutoSelection = nil
-			autoSelected := !autoSelectedAt.IsZero()
-			// Start the close countdown at the click, independent of panel updates
-			if autoSelected {
-				s.operatorCloseAt = autoSelectedAt.Add(idleMenuTimeout)
-			}
-			if action.Kind == "preset" {
-				s.menuActivity = time.Now()
-			}
-			elapsed := time.Since(start).Round(time.Millisecond)
-			if err == nil {
-				s.trace("GSX", fmt.Sprintf("Menu command completed in %s", elapsed))
-			} else {
-				s.traceFailure("GSX", fmt.Sprintf("Menu command failed after %s", elapsed), err)
-			}
-			if selected != "" {
-				matched := service
-				if matched == "" || custom {
-					matched = menuService(selected)
-				}
-				// Update service state without a voice response after an automatic click
-				s.acknowledge(prefs, matched, selected, !autoSelected && (service != "" || corrected))
-			}
-			// The stuck navigation menu needs the GSX hotfix prompt
-			if errors.Is(err, gsx.ErrHotfix) {
-				s.async(func() { s.showHotfix() })
-				return false, !autoSelected
-			}
-			if err != nil {
-				// Refresh stale choices only when no automatic click was sent
-				if !autoSelected && errors.Is(err, gsx.ErrMenuChanged) {
-					session.ReadMenu()
-				}
-				log("GSX", err.Error())
-				return false, !autoSelected
-			}
-			// A pending operator click has its own log and does not complete a requested service
-			if selected != "" {
-				log("GSX", fmt.Sprintf("Menu option %q matched and selected", selected))
-			}
-			return selected != "", false
-		}
-		switch action.Kind {
-		case "preset":
-			log("PRESET", fmt.Sprintf("Preset %q triggered", action.Preset))
-			done, readouts := 0, 0
-			// A duplicate preset entry may retry a failed service but won't repeat a successful one
-			seen := map[string]bool{}
-			for _, service := range action.Services {
-				if s.ctx.Err() != nil {
-					return
-				}
-				if service == config.ReadMenuAction {
-					readouts++
-				}
-				if seen[service] {
-					continue
-				}
-				if completed, _ := execute(service); completed {
-					if service != config.ReadMenuAction {
-						done++
-					}
-					seen[service] = true
-				}
-			}
-			s.async(func() {
-				result := fmt.Sprintf("%d/%d services ok", done, len(action.Services)-readouts)
-				// Count queued readouts separately from completed GSX services
-				if readouts > 0 {
-					result += fmt.Sprintf(", %d/%d menu readouts queued", queuedReadouts, readouts)
-				}
-				s.log("PRESET", fmt.Sprintf("Preset %q complete: %s", action.Preset, result))
-				s.trace("CMD", "Preset completed: "+result)
-			})
-		case "service":
-			if _, playErrorCue := execute(action.Services[0]); playErrorCue {
-				s.async(func() { s.cue(prefs, "error", "", true) })
-			}
-		case "menu":
-			execute("")
-		case "greeting":
-			s.async(func() { s.cue(prefs, "greeting", "", false) })
-			log("GSX", "Ground crew greeting")
-		// Play the error cue and leave GSX alone when several services match
-		case "ambiguous":
-			s.async(func() { s.cue(prefs, "error", "", true) })
-			log("SYS", "Multiple cmds detected")
-		default:
-			log("SYS", "No command recognised")
-			s.async(func() { s.cue(prefs, "error", "", true) })
-		}
-	})
-}
-
-func menuService(label string) string {
-	label = strings.NewReplacer("-", "", "_", "").Replace(strings.ToUpper(label))
-	// Check deboarding first because its label also contains boarding.
-	for _, service := range []string{"GPU", "JETWAY", "STAIRS", "DEBOARDING", "BOARDING", "CATERING", "CLEANING", "DEICE", "LAVATORY", "PUSHBACK", "REFUELING", "WATER"} {
-		if strings.Contains(label, service) {
-			return service
-		}
-	}
-	return ""
 }

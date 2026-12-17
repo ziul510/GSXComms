@@ -361,17 +361,17 @@ func debugReason(err error) string {
 		return "access denied"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return "unexpected end of response"
-	case errors.Is(err, gsx.ErrDisconnected):
+	case errors.Is(err, gsx.ErrSimDisconnected):
 		return "SimConnect disconnected"
-	case errors.Is(err, gsx.ErrMenuChanged):
-		return "menu changed before selection"
-	case errors.Is(err, gsx.ErrHotfix):
-		return "GSX hotfix required"
-	case errors.Is(err, gsx.ErrMenuInactive):
-		return "GSX did not populate the menu"
-	case errors.Is(err, gsx.ErrAdditionalMenuInactive):
-		return "GSX did not open the Additional Services menu"
-	case errors.Is(err, gsx.ErrNoMenuMatch):
+	case errors.Is(err, gsx.ErrStaleState):
+		return "GSX state changed before the command was sent"
+	case errors.Is(err, gsx.ErrNotReady):
+		return "Couatl Remote API unavailable"
+	case errors.Is(err, gsx.ErrOutcomeUnknown):
+		return "GSX command outcome unknown"
+	case errors.Is(err, gsx.ErrUnsupportedCapability):
+		return "Couatl Remote API capability unavailable"
+	case errors.Is(err, errNoMenuMatch):
 		return "no matching menu option"
 	case errors.Is(err, errMicUnavailable):
 		return "selected microphone unavailable"

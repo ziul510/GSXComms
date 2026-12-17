@@ -6,7 +6,7 @@ use simconnect::{
     OpenError, SimConnect,
     proto::{
         codec::PacketReader,
-        enums::{DataRequestFlags, DataSetFlags, DataType, Period, RecvId},
+        enums::{DataRequestFlags, DataType, Period, RecvId},
         recv::{parse_exception, parse_sim_object_data},
     },
     transport::{self, DEFAULT_PIPE_NAME, PREPAR3D_PIPE_NAMES, Transport},
@@ -23,7 +23,6 @@ use tokio::{sync::mpsc, time::timeout};
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Get { name: String, timeout_ms: u64 },
-    Set { name: String, value: f64 },
 }
 
 #[derive(Default, Serialize)]
@@ -47,10 +46,6 @@ fn units(name: &str) -> Option<&'static str> {
         "GPS GROUND SPEED" | "GROUND VELOCITY" => Some("knots"),
         "PLANE LATITUDE" | "PLANE LONGITUDE" => Some("degrees"),
         "PLANE ALTITUDE" => Some("feet"),
-        "L:FSDT_GSX_COUATL_STARTED"
-        | "L:FSDT_GSX_SET_REMOTECONTROL"
-        | "L:FSDT_GSX_MENU_OPEN"
-        | "L:FSDT_GSX_MENU_CHOICE" => Some("number"),
         _ => None,
     }
 }
@@ -117,16 +112,14 @@ async fn wait_for_reply(
     definition: u32,
     registered: u32,
     sent: u32,
-    request_id: Option<u32>,
+    request_id: u32,
     wait: Duration,
 ) -> Reply {
     let result = timeout(wait, async {
         loop {
             // Match late reads by request and definition IDs and exceptions by send ID
             match messages.recv().await {
-                Some(Message::Value(id, def, value))
-                    if Some(id) == request_id && def == definition =>
-                {
+                Some(Message::Value(id, def, value)) if id == request_id && def == definition => {
                     return if value.is_finite() {
                         Reply {
                             value: Some(value),
@@ -151,9 +144,7 @@ async fn wait_for_reply(
     .await;
     match result {
         Ok(reply) => reply,
-        Err(_) if request_id.is_some() => error("SimConnect read timed out", false),
-        // The wire protocol only acknowledges failed writes, so allow a short exception window
-        Err(_) => Reply::default(),
+        Err(_) => error("SimConnect read timed out", false),
     }
 }
 
@@ -172,76 +163,43 @@ async fn request(
     next_id: &mut u32,
     messages: &mut mpsc::Receiver<Message>,
 ) -> Reply {
-    let name = match &request {
-        Request::Get { name, .. } | Request::Set { name, .. } => name,
-    };
-    let Some(unit) = units(name) else {
+    let Request::Get { name, timeout_ms } = request;
+    let Some(unit) = units(&name) else {
         return error("Unsupported simulator variable", false);
     };
-    let (definition, registered) = match definitions.get(name) {
+    let (definition, registered) = match definitions.get(&name) {
         Some(ids) => *ids,
         None => {
             // Keep a variable's definition and the registration send ID for this connection
             let definition = definitions.len() as u32 + 1;
             match sim
-                .add_to_data_definition(definition, name, Some(unit), DataType::Float64, 0.0, -1)
+                .add_to_data_definition(definition, &name, Some(unit), DataType::Float64, 0.0, -1)
                 .await
             {
                 Ok(id) => {
-                    definitions.insert(name.clone(), (definition, id));
+                    definitions.insert(name, (definition, id));
                     (definition, id)
                 }
                 Err(reason) => return error(reason.to_string(), true),
             }
         }
     };
-    let (sent, id, wait) = match request {
-        Request::Get { timeout_ms, .. } => {
-            *next_id = next_id.wrapping_add(1);
-            (
-                sim.request_data_on_sim_object(
-                    *next_id,
-                    definition,
-                    0,
-                    Period::Once,
-                    DataRequestFlags::empty(),
-                    0,
-                    0,
-                    0,
-                )
-                .await,
-                Some(*next_id),
-                Duration::from_millis(timeout_ms.clamp(1, 850)),
-            )
-        }
-        Request::Set { value, .. } => {
-            if !value.is_finite()
-                || !matches!(
-                    name.as_str(),
-                    "L:FSDT_GSX_SET_REMOTECONTROL"
-                        | "L:FSDT_GSX_MENU_OPEN"
-                        | "L:FSDT_GSX_MENU_CHOICE"
-                )
-            {
-                return error("Unsupported simulator write", false);
-            }
-            (
-                sim.set_data_on_sim_object(
-                    definition,
-                    0,
-                    DataSetFlags::DEFAULT,
-                    0,
-                    8,
-                    &value.to_le_bytes(),
-                )
-                .await,
-                None,
-                Duration::from_millis(45),
-            )
-        }
-    };
+    *next_id = next_id.wrapping_add(1);
+    let sent = sim
+        .request_data_on_sim_object(
+            *next_id,
+            definition,
+            0,
+            Period::Once,
+            DataRequestFlags::empty(),
+            0,
+            0,
+            0,
+        )
+        .await;
+    let wait = Duration::from_millis(timeout_ms.clamp(1, 850));
     match sent {
-        Ok(sent) => wait_for_reply(messages, definition, registered, sent, id, wait).await,
+        Ok(sent) => wait_for_reply(messages, definition, registered, sent, *next_id, wait).await,
         Err(reason) => error(reason.to_string(), true),
     }
 }
@@ -327,12 +285,12 @@ mod tests {
         tx.send(Message::Value(1, 4, 10.0)).await.unwrap();
         tx.send(Message::Value(2, 3, 20.0)).await.unwrap();
         tx.send(Message::Value(2, 4, 30.0)).await.unwrap();
-        let reply = wait_for_reply(&mut rx, 4, 6, 9, Some(2), Duration::from_millis(20)).await;
+        let reply = wait_for_reply(&mut rx, 4, 6, 9, 2, Duration::from_millis(20)).await;
         assert_eq!(reply.value, Some(30.0));
     }
 
     #[tokio::test]
-    async fn write_reports_the_matching_exception() {
+    async fn read_reports_the_matching_exception() {
         let (tx, mut rx) = mpsc::channel(2);
         tx.send(Message::Exception(8, "unrelated".into()))
             .await
@@ -340,10 +298,20 @@ mod tests {
         tx.send(Message::Exception(9, "rejected".into()))
             .await
             .unwrap();
-        let reply = wait_for_reply(&mut rx, 4, 6, 9, None, Duration::from_millis(20)).await;
+        let reply = wait_for_reply(&mut rx, 4, 6, 9, 2, Duration::from_millis(20)).await;
         assert_eq!(
             reply.error.as_deref(),
             Some("SimConnect request failed: rejected")
         );
+    }
+
+    #[test]
+    fn protocol_accepts_only_telemetry_reads() {
+        assert!(
+            serde_json::from_str::<Request>(r#"{"op":"set","name":"PLANE ALTITUDE","value":12}"#)
+                .is_err()
+        );
+        assert!(units("L:FSDT_GSX_COUATL_STARTED").is_none());
+        assert_eq!(units("GPS GROUND SPEED"), Some("knots"));
     }
 }

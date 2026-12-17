@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,10 +20,9 @@ import (
 )
 
 type helperRequest struct {
-	Op        string  `json:"op"`
-	Name      string  `json:"name"`
-	Value     float64 `json:"value"`
-	TimeoutMS int64   `json:"timeout_ms"`
+	Op        string `json:"op"`
+	Name      string `json:"name"`
+	TimeoutMS int64  `json:"timeout_ms"`
 }
 
 type helperReply struct {
@@ -31,7 +31,7 @@ type helperReply struct {
 	Fatal bool     `json:"fatal"`
 }
 
-// Serialize individual exchanges so telemetry can run between menu operations
+// Serialize telemetry exchanges so reads cannot trade replies
 type helperTransport struct {
 	gate chan struct{}
 	cmd  *exec.Cmd
@@ -41,9 +41,10 @@ type helperTransport struct {
 	recv *json.Decoder
 }
 
-var errWriteUncertain = errors.New("SimConnect write outcome unknown")
+var ErrSimDisconnected = errors.New("SimConnect disconnected")
 
-func Connect(ctx context.Context) (Transport, error) {
+// ConnectTelemetry starts the read-only helper beside the current executable
+func ConnectTelemetry(ctx context.Context) (*helperTransport, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -53,7 +54,7 @@ func Connect(ctx context.Context) (Transport, error) {
 	return connectHelper(ctx, cmd)
 }
 
-func connectHelper(ctx context.Context, cmd *exec.Cmd) (Transport, error) {
+func connectHelper(ctx context.Context, cmd *exec.Cmd) (*helperTransport, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -73,36 +74,27 @@ func connectHelper(ctx context.Context, cmd *exec.Cmd) (Transport, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	// Read the helper's unsolicited handshake before exposing the transport.
-	if _, err := transport.exchange(ctx, nil, nil); err != nil {
+	if _, err := transport.exchange(ctx, nil); err != nil {
 		_ = transport.Close()
 		return nil, fmt.Errorf("SimConnect unavailable: %w", err)
 	}
 	return transport, nil
 }
 
-func (t *helperTransport) exchange(ctx context.Context, req *helperRequest, check func() error) (helperReply, error) {
+func (t *helperTransport) exchange(ctx context.Context, req *helperRequest) (helperReply, error) {
 	select {
-	// Hold the gate across the round trip so telemetry and menu requests cannot trade replies.
 	case t.gate <- struct{}{}:
 		defer func() { <-t.gate }()
 	case <-ctx.Done():
 		return helperReply{}, ctx.Err()
 	}
 	if t.cmd == nil {
-		return helperReply{}, ErrDisconnected
+		return helperReply{}, ErrSimDisconnected
 	}
 	if err := ctx.Err(); err != nil {
 		return helperReply{}, err
 	}
-	if check != nil {
-		if err := check(); err != nil {
-			return helperReply{}, err
-		}
-		if err := ctx.Err(); err != nil {
-			return helperReply{}, err
-		}
-	}
-	if req != nil && req.Op == "get" {
+	if req != nil {
 		req.TimeoutMS = 350
 		if deadline, ok := ctx.Deadline(); ok {
 			// Leave time for the helper to return its reply before the caller times out.
@@ -112,9 +104,7 @@ func (t *helperTransport) exchange(ctx context.Context, req *helperRequest, chec
 			}
 			req.TimeoutMS = min(req.TimeoutMS, remaining.Milliseconds())
 		}
-	}
-	if req != nil {
-		// Bound stalled pipe writes and reads even when the console supplies no deadline
+		// Bound stalled pipes even when the caller supplies no deadline
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Second)
 		defer cancel()
@@ -141,11 +131,7 @@ func (t *helperTransport) exchange(ctx context.Context, req *helperRequest, chec
 		if req == nil {
 			return helperReply{}, err
 		}
-		// A lost reply can mean the simulator already processed the write
-		if req.Op == "set" {
-			err = errors.Join(errWriteUncertain, err)
-		}
-		return helperReply{}, errors.Join(ErrDisconnected, err)
+		return helperReply{}, errors.Join(ErrSimDisconnected, err)
 	}
 	select {
 	case result := <-sent:
@@ -164,25 +150,36 @@ func (t *helperTransport) exchange(ctx context.Context, req *helperRequest, chec
 	}
 }
 
-func (t *helperTransport) Get(ctx context.Context, name string) (float64, error) {
-	reply, err := t.exchange(ctx, &helperRequest{Op: "get", Name: name}, nil)
+func (t *helperTransport) read(ctx context.Context, name string) (float64, error) {
+	reply, err := t.exchange(ctx, &helperRequest{Op: "get", Name: name})
 	if err != nil {
 		return 0, err
 	}
 	// A missing value is a protocol error because zero can be valid telemetry.
-	if reply.Value == nil {
-		return 0, errors.New("SimConnect helper returned no value")
+	if reply.Value == nil || math.IsNaN(*reply.Value) || math.IsInf(*reply.Value, 0) {
+		return 0, errors.New("SimConnect helper returned no finite value")
 	}
 	return *reply.Value, nil
 }
 
-func (t *helperTransport) Set(ctx context.Context, name string, value float64) error {
-	return t.setChecked(ctx, name, value, nil)
+// GroundSpeed reads the same aircraft speed used by the transmission gate
+func (t *helperTransport) GroundSpeed(ctx context.Context) (float64, error) {
+	return t.read(ctx, "GPS GROUND SPEED")
 }
 
-func (t *helperTransport) setChecked(ctx context.Context, name string, value float64, check func() error) error {
-	_, err := t.exchange(ctx, &helperRequest{Op: "set", Name: name, Value: value}, check)
-	return err
+// Altitude reads aircraft altitude in feet for the PTT gate
+func (t *helperTransport) Altitude(ctx context.Context) (float64, error) {
+	return t.read(ctx, "PLANE ALTITUDE")
+}
+
+// Location reads aircraft coordinates for the offline accent lookup
+func (t *helperTransport) Location(ctx context.Context) (float64, float64, error) {
+	lat, err := t.read(ctx, "PLANE LATITUDE")
+	if err != nil {
+		return 0, 0, err
+	}
+	lon, err := t.read(ctx, "PLANE LONGITUDE")
+	return lat, lon, err
 }
 
 func (t *helperTransport) Close() error {

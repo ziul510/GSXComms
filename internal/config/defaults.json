@@ -18,7 +18,6 @@
     "mute_gsx_audio_during_crew_voice": true,
     "debug_mode": false,
     "max_recording_seconds": 45,
-    "gsx_hotfix_completed": false,
     "speech_provider": "orukeet",
     "mistral_model": "voxtral-small-transcribe-3",
     "presets": [],

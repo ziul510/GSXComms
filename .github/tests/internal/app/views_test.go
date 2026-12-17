@@ -8,18 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/ziul510/GSXCommsGo/internal/config"
-	"github.com/ziul510/GSXCommsGo/internal/gsx"
-	"github.com/ziul510/GSXCommsGo/internal/models"
 )
 
 func TestMainMinimizeToTray(t *testing.T) {
@@ -131,16 +126,16 @@ func TestMainShowsPTTAvailability(t *testing.T) {
 }
 
 func TestFullJobQueueKeepsControlsUsable(t *testing.T) {
-	// An unbuffered queue with no receiver makes every enqueue fail immediately
-	s := &state{cfg: config.Defaults(), overlay: true, menu: gsx.ParseMenu("Ramp\nJetway"), jobs: make(chan func(context.Context, *gsx.Session))}
-	s.toggleConnect()
+	s, fake := testCouatlState(t)
+	s.overlay = true
+	s.live = fake.Snapshot()
+	s.jobs, s.answers = make(chan remoteJob), make(chan remoteJob)
 	s.toggleMenu()
 	s.submit("one")
-	if s.busy || !s.overlay || len(s.highlights) != 0 {
-		t.Fatalf("busy=%v overlay=%v highlights=%d", s.busy, s.overlay, len(s.highlights))
+	if !s.overlay {
+		t.Fatal("a rejected menu close hid the overlay")
 	}
 }
-
 func TestSettingsDraftPreservesOtherWindowChanges(t *testing.T) {
 	s := &state{cfg: config.Defaults(), saves: make(chan *saveRequest, 2)}
 	// Take the opening snapshot before simulating a save from a separate dialog
@@ -256,8 +251,8 @@ func TestForceAccentPersistsAfterCrewCues(t *testing.T) {
 		t.Fatal("Settings did not queue a save")
 	}
 
-	s.cue(commandPrefs, "greeting", "", false)
-	s.cue(commandPrefs, "boarding", "", false)
+	s.cue(commandPrefs, "greeting", false)
+	s.cue(commandPrefs, "boarding", false)
 	for _, cue := range s.audioQueue {
 		candidate := crewAccentCandidates(cue.prefs, nil, nil)[0]
 		if _, name := installedCrewAccent(config.Get[[]string](cue.prefs, "installed_packs"), candidate); name != "Scottish" {
@@ -624,405 +619,25 @@ func TestTransmissionSpeedGate(t *testing.T) {
 	}
 }
 
-func TestOfflineAutoConnectWaitsAndQueuesOneAttempt(t *testing.T) {
-	s := &state{cfg: config.Defaults(), jobs: make(chan func(context.Context, *gsx.Session), 2), lastConnect: time.Now()}
+func TestOfflineAutoConnectHonorsSettingsAndCooldown(t *testing.T) {
+	s := &state{cfg: config.Defaults(), lastConnect: time.Now()}
+	original := s.lastConnect
 	s.retryConnection()
-	if len(s.jobs) != 0 {
+	if s.busy || s.lastConnect != original {
 		t.Fatal("retried within the connection cooldown")
 	}
-	// Age the previous attempt so the disabled setting is the only reason to skip reconnecting.
 	s.lastConnect = time.Now().Add(-16 * time.Second)
 	s.cfg.Put("auto_connect_sim", false)
 	s.retryConnection()
-	if len(s.jobs) != 0 {
-		t.Fatal("queued an automatic connection after the user disabled it")
-	}
-	s.cfg.Put("auto_connect_sim", true)
-	s.retryConnection()
-	s.retryConnection()
-	if !s.busy || len(s.jobs) != 1 {
-		t.Fatalf("queued %d attempts, busy=%v", len(s.jobs), s.busy)
+	if s.busy {
+		t.Fatal("retried after the user disabled auto-connect")
 	}
 }
-
-type menuChoices struct {
-	selected    []int
-	afterChoice func()
-	open        bool
-}
-
-// Keep the simulator flag in sync with menu open and close writes
-func (m *menuChoices) Get(ctx context.Context, name string) (float64, error) {
-	if name == gsx.MenuOpen && m.open {
-		return 1, ctx.Err()
-	}
-	return 0, ctx.Err()
-}
-func (m *menuChoices) Set(ctx context.Context, name string, value float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Record only choices Remote and open flag writes aren't part of this assertion
-	if name == gsx.MenuChoice {
-		m.selected = append(m.selected, int(value))
-		if m.afterChoice != nil {
-			m.afterChoice()
-		}
-	}
-	if name == gsx.MenuOpen {
-		m.open = value > 0
-	}
-	return nil
-}
-func (*menuChoices) Close() error { return nil } // There is no native simulator handle in this fixture
-
-func TestCommandUsesCurrentMenuAndPreservesPresetOrder(t *testing.T) {
-	s := &state{dir: t.TempDir(), ctx: t.Context(), cfg: config.Defaults(), connected: true, speechReady: true,
-		overlay: true, menuWatch: true, services: make(map[string]bool), jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	s.groundSpeed.Store(&speedReading{0, time.Now()})
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	s.cfg.Put("auto_select_operator", false)
-	s.cfg.Put("mute_gsx_audio_during_crew_voice", false)
-	s.menu = gsx.ParseMenu("Ramp\nJetway")
-	current := gsx.ParseMenu("Ramp\nRefuel\nJetway")
-	tr := &menuChoices{}
-	session := gsx.New(tr, "")
-	session.ReadMenu = func() gsx.Menu { return current }
-	s.menuCache.Store(&sessionMenuCache{})
-	s.observeMenuReads(session)
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-
-	// A command queued at a valid speed can still be rejected when it runs
-	s.submit("one")
-	s.groundSpeed.Store(&speedReading{0, time.Now().Add(-3 * time.Second)})
-	(<-s.jobs)(s.ctx, session)
-	s.main.FrameFn()
-	if !strings.Contains(strings.Join(s.lines, "\n"), "Taxi speed unavailable") || len(tr.selected) != 0 {
-		t.Fatal("stale speed allowed queued command")
-	}
-	s.groundSpeed.Store(&speedReading{0, time.Now()})
-
-	// The displayed slot is stale by the time the queued selection runs
-	s.submit("one")
-	(<-s.jobs)(s.ctx, session)
-	if len(tr.selected) != 0 {
-		t.Fatal("selected a different item after the menu changed")
-	}
-
-	s.main.FrameFn()
-	if !s.menu.Same(current) {
-		t.Fatal("stale selection did not refresh the displayed page")
-	}
-
-	if err := session.Release(s.ctx); err != nil {
-		t.Fatal(err)
-	}
-	// Only Broader Mode should look up the current page for an unrecognized command
-	current = gsx.Menu{}
-	session.ReadMenu = func() gsx.Menu {
-		if tr.open {
-			return gsx.ParseMenu("Operators\nSwissport")
-		}
-		return current
-	}
-	s.cfg.Put("enable_menu_matching", false)
-	s.submit("swisport")
-	(<-s.jobs)(s.ctx, session)
-	if len(tr.selected) != 0 || tr.open {
-		t.Fatal("an unrecognized command opened or selected from the menu with Broader Mode off")
-	}
-	s.cfg.Put("enable_menu_matching", true)
-	s.submit("swisport")
-	readMenu := session.ReadMenu
-	session.ReadMenu = func() gsx.Menu {
-		if tr.open {
-			s.groundSpeed.Store(&speedReading{51, time.Now()})
-		}
-		return readMenu()
-	}
-	(<-s.jobs)(s.ctx, session)
-	if len(tr.selected) != 0 || tr.open {
-		t.Fatal("a speed change during correction allowed a choice or left the menu open")
-	}
-	s.groundSpeed.Store(&speedReading{0, time.Now()})
-	session.ReadMenu = readMenu
-	s.submit("swisport")
-	(<-s.jobs)(s.ctx, session)
-	s.main.FrameFn()
-	if !slices.Equal(tr.selected, []int{0}) || !strings.Contains(strings.Join(s.lines, "\n"), "swisport → Swissport") {
-		t.Fatalf("command did not use the updated menu: %v", tr.selected)
-	}
-	tr.selected = nil
-	current = gsx.ParseMenu("Ramp\nRefuel\nJetway\nRequest cabin check")
-	session.ReadMenu = func() gsx.Menu { return current }
-	// A preset can share its codeword with a visible menu option
-	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "jetway", Enabled: true, Services: []string{"JETWAY", "Custom: Cabin Check", "REFUELING", "JETWAY"}}})
-	outer, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	// Cancel the outer job on the first choice to check that later services get their own deadline
-	tr.afterChoice = cancel
-	s.submit("jetway")
-	(<-s.jobs)(outer, session)
-	if !slices.Equal(tr.selected, []int{1, 2, 0}) {
-		t.Fatalf("preset choices=%v", tr.selected)
-	}
-}
-
-func TestLocalSpeechKeepsOriginalPresetCodeword(t *testing.T) {
-	s := &state{dir: t.TempDir(), cfg: config.Defaults(), ctx: t.Context(), speechReady: true,
-		jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	s.cfg.Put("simulation_mode", true)
-	s.cfg.Put("auto_select_operator", false)
-	s.cfg.Put("mute_gsx_audio_during_crew_voice", false)
-	s.cfg.Put("presets", []config.Preset{
-		{Name: "Fuel", Codeword: "ground power", Enabled: true, Services: []string{"REFUELING"}},
-		{Name: "Ramp", Codeword: "ground powder", Enabled: true, Services: []string{"JETWAY"}},
-	})
-	transport := &menuChoices{}
-	session := gsx.New(transport, t.TempDir())
-	session.ReadMenu = func() gsx.Menu { return gsx.ParseMenu("Ramp\nGround Power\nJetway\nRefuel") }
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-
-	// This phrase matches one preset before correction and a different one afterward.
-	s.submitCommand("ground powder", true)
-	(<-s.jobs)(s.ctx, session)
-	if !slices.Equal(transport.selected, []int{1}) {
-		t.Fatalf("GSX choices = %v, want [1] for Jetway", transport.selected)
-	}
-}
-
-// An automatic click ends its step silently and only presets keep executing
-func TestAutoOperatorLogsWithoutResponse(t *testing.T) {
-	for _, test := range []struct {
-		name, initial, command, outcome, cue string
-		choices                              []int
-		waitError, fuel                      bool
-	}{
-		{"pending operator", "", "request refueling", "request refueling", "", []int{1}, false, false},
-		{"service then operator", "Ramp\nRequest refueling", "request refueling", `Menu option "Request refueling" matched`, "", []int{0, 1}, false, false},
-		{"fuel after operator", "Ramp\nRequest refueling", "request refueling", `Menu option "Request refueling" matched`, "", []int{0, 1}, false, true},
-		{"interrupted panel wait", "Ramp\nRequest refueling", "request refueling", "interrupted panel wait", "", []int{0, 1}, true, false},
-		{"preset after pending operator", "", "prepare ramp", "1/2 services ok", "catering", []int{1, 0}, false, false},
-		{"preset after service operator", "Ramp\nRequest refueling", "prepare ramp", "2/2 services ok", "catering", []int{0, 1, 0}, false, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			s := &state{dir: t.TempDir(), cfg: config.Defaults(), ctx: t.Context(), speechReady: true,
-				jobs: make(chan func(context.Context, *gsx.Session), 1), debug: make(chan debugEvent, 10)}
-			s.debugEnabled.Store(true)
-			s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-			s.cfg.Put("simulation_mode", true)
-			s.cfg.Put("auto_select_operator", true)
-			s.cfg.Put("mute_gsx_audio_during_crew_voice", false)
-			s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true, Services: []string{"REFUELING", "CATERING"}}})
-			operator := gsx.ParseMenu("Operators\nSwissport\nGSX Choice – Menzies")
-			page := operator
-			// The service choice advances the fake panel to the operator prompt
-			if test.initial != "" {
-				page = gsx.ParseMenu(test.initial)
-			}
-			transport := &menuChoices{open: test.initial == ""}
-			fuel := gsx.ParseMenu("Select refueling level\n50%\n100%")
-			transport.afterChoice = func() {
-				// Fuel prompts replace the operator page once GSX chooses the provider
-				if test.fuel && len(transport.selected) == len(test.choices) {
-					page = fuel
-				} else if test.cue == "" || len(transport.selected) < len(test.choices)-1 {
-					page = operator
-				}
-			}
-			session := gsx.New(transport, t.TempDir())
-			session.ReadMenu = func() gsx.Menu {
-				// Standalone commands must never read back after the automatic click
-				if test.cue == "" && len(transport.selected) == len(test.choices) {
-					t.Fatal("read the page after the automatic click")
-				}
-				return page
-			}
-			var operatorWait time.Duration
-			session.Sleep = func(ctx context.Context, delay time.Duration) error {
-				// Couatl can leave the operator page visible beyond the click's 300 ms wait
-				if test.cue != "" && len(transport.selected) == len(test.choices)-1 {
-					operatorWait += delay
-					if operatorWait >= 400*time.Millisecond {
-						page = gsx.ParseMenu("Ramp\nRequest catering")
-					}
-				}
-				// The audit event must survive a wait failure after the write succeeds
-				if test.waitError && delay == 300*time.Millisecond && len(transport.selected) == len(test.choices) {
-					return errors.New(test.outcome)
-				}
-				return ctx.Err()
-			}
-
-			s.submit(test.command)
-			(<-s.jobs)(s.ctx, session)
-			s.main.FrameFn()
-			if !slices.Equal(transport.selected, test.choices) {
-				t.Fatalf("GSX choices = %v, want %v", transport.selected, test.choices)
-			}
-			// Only the later preset step may respond and supersede the operator timeout
-			if test.cue != "" {
-				if len(s.audioQueue) != 1 || s.audioQueue[0].cue != test.cue || !s.operatorCloseAt.IsZero() {
-					t.Fatalf("audio = %v, operator deadline = %v", s.audioQueue, s.operatorCloseAt)
-				}
-			} else {
-				if len(s.audioQueue) != 0 {
-					t.Fatalf("unexpected audio = %v", s.audioQueue)
-				}
-				closeAt := s.operatorCloseAt
-				if test.fuel {
-					if closeAt.IsZero() || !page.IsFuelQuantity() || s.handleOperatorMenuTimeout(session, page, closeAt) || !transport.open || !s.operatorCloseAt.IsZero() {
-						t.Fatal("automatic operator close dismissed the fuel quantity prompt")
-					}
-				} else if closeAt.IsZero() || !s.handleOperatorMenuTimeout(session, page, closeAt.Add(-time.Nanosecond)) || !transport.open {
-					t.Fatal("GSX menu did not stay open until the close deadline")
-				} else if !s.handleOperatorMenuTimeout(session, page, closeAt) || transport.open || !s.operatorCloseAt.IsZero() {
-					t.Fatal("GSX menu did not close at the deadline")
-				}
-			}
-			message := `Auto-selected menu option "GSX Choice – Menzies"`
-			console := strings.Join(s.lines, "\n")
-			if !strings.Contains(console, test.outcome) {
-				t.Fatalf("unexpected console: %s", console)
-			}
-			var consoleTimestamp string
-			for _, line := range s.lines {
-				if timestamp, ok := strings.CutSuffix(strings.TrimPrefix(line, "[GSX]: "), "  "+message); ok {
-					consoleTimestamp = timestamp
-					break
-				}
-			}
-			if _, err := time.Parse("2006-01-02 15:04:05.000", consoleTimestamp); err != nil {
-				t.Fatalf("missing timestamped auto-selection in console: %s", console)
-			}
-			for len(s.debug) != 0 {
-				line := (<-s.debug).line
-				if timestamp, _, _ := strings.Cut(line, "  "); strings.Contains(line, message) {
-					if _, err := time.Parse("2006-01-02 15:04:05.000", timestamp); err != nil {
-						t.Fatalf("invalid debug timestamp: %s", line)
-					}
-					return
-				}
-			}
-			t.Fatal("auto-selection missing from debug log")
-		})
-	}
-}
-
-func TestTypedReadoutPrecedesTransmissionGates(t *testing.T) {
-	s := &state{dir: t.TempDir(), cfg: config.Defaults(), ctx: t.Context(),
-		jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	// Use a speed that would block transmission to check that typed readout is independent.
-	s.groundSpeed.Store(&speedReading{80, time.Now()})
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	s.cfg.Put("read_gsx_menus_aloud_after_keyword", true)
-	s.cfg.Put("gsx_menu_reader_keyword", "read menu")
-	s.submit("read menu")
-	(<-s.jobs)(s.ctx, gsx.New(&menuChoices{}, t.TempDir()))
-	s.main.FrameFn()
-	log := strings.Join(s.lines, "\n")
-	if !strings.Contains(log, "Kokoro menu-reader model is unavailable") || strings.Contains(log, "Taxi speed") {
-		t.Fatalf("readout did not reach Kokoro: %s", log)
-	}
-}
-
-func TestPresetQueuesReadoutBetweenServiceCues(t *testing.T) {
-	s := &state{dir: t.TempDir(), ctx: t.Context(), cfg: config.Defaults(), speechReady: true,
-		jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	s.cfg.Put(config.MenuReadoutSetting, true)
-	s.cfg.Put("simulation_mode", true)
-	s.cfg.Put("auto_select_operator", false)
-	s.cfg.Put("mute_gsx_audio_during_crew_voice", false)
-	s.cfg.Put("presets", []config.Preset{{Name: "Ramp", Codeword: "prepare ramp", Enabled: true,
-		Services: []string{"REFUELING", config.ReadMenuAction, "CATERING"}}})
-	model, _ := models.Lookup("kokoro")
-	// Create a ready-on-disk fixture to test queue order without running Kokoro.
-	base := model.Directory(s.dir)
-	for _, entry := range model.Files {
-		path := filepath.Join(base, entry.Path)
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Truncate(path, entry.Bytes); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(base, ".verified"), []byte(model.Revision), 0600); err != nil {
-		t.Fatal(err)
-	}
-	page := gsx.ParseMenu("Ramp\nRefuel\nCatering")
-	transport := &menuChoices{}
-	session := gsx.New(transport, t.TempDir())
-	session.ReadMenu = func() gsx.Menu { return page }
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	s.submit("prepare ramp")
-	(<-s.jobs)(s.ctx, session)
-	s.main.FrameFn()
-	if !slices.Equal(transport.selected, []int{0, 1}) {
-		t.Fatalf("GSX choices = %v", transport.selected)
-	}
-	queue := s.audioQueue
-	if len(queue) != 3 || queue[0].cue != "refueling" || queue[1].readout != "One: Refuel. Two: Catering." || queue[2].cue != "catering" {
-		t.Fatalf("preset audio queued out of order: %+v", queue)
-	}
-	if !strings.Contains(strings.Join(s.lines, "\n"), "2/2 services ok, 1/1 menu readouts queued") {
-		t.Fatalf("preset did not report queued readout separately: %v", s.lines)
-	}
-}
-
-func TestNumberSelectionUsesNormalizedText(t *testing.T) {
-	dir := t.TempDir()
-	// Map a homophone to one so only the normalized text can select the visible slot.
-	if err := os.WriteFile(filepath.Join(dir, "words.json"), []byte(`{"CUSTOM":{"keywords":["one"],"bias_variants":["won"]}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	page := gsx.ParseMenu("Ramp\nJetway")
-	s := &state{dir: dir, cfg: config.Defaults(), ctx: t.Context(), menu: page, overlay: true, menuWatch: true,
-		speechReady: true, jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	s.groundSpeed.Store(&speedReading{0, time.Now()})
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	transport := &menuChoices{}
-	session := gsx.New(transport, t.TempDir())
-	session.ReadMenu = func() gsx.Menu { return page }
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	s.cfg.Put("enable_menu_matching", false)
-	for _, input := range []string{"won", "option one"} {
-		transport.selected = nil
-		s.submit(input)
-		(<-s.jobs)(s.ctx, session)
-		if !slices.Equal(transport.selected, []int{0}) {
-			t.Fatalf("%q selected %v", input, transport.selected)
-		}
-	}
-}
-
-func TestExplicitNumberBypassesMenuCorrection(t *testing.T) {
-	s := &state{dir: t.TempDir(), cfg: config.Defaults(), ctx: t.Context(), speechReady: true,
-		jobs: make(chan func(context.Context, *gsx.Session), 1)}
-	s.groundSpeed.Store(&speedReading{0, time.Now()})
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	transport := &menuChoices{}
-	session := gsx.New(transport, t.TempDir())
-	// Put the digit in a different label to expose accidental fuzzy matching.
-	session.ReadMenu = func() gsx.Menu { return gsx.ParseMenu("Ramp\nGate 2\nAdditional Services") }
-	session.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	s.submit("option 2")
-	(<-s.jobs)(s.ctx, session)
-	if !slices.Equal(transport.selected, []int{1}) {
-		t.Fatalf("explicit number selected %v", transport.selected)
-	}
-}
-
 func TestMenuReadoutFormatting(t *testing.T) {
 	// Use actual panel labels to check number formatting and punctuation cleanup together
-	options := gsx.ParseMenu("GSX\n1. Request de-icing\n2. Stand B-12")
+	options := []string{"Request de-icing", "Stand B-12"}
 	want := "One: Request de icing. Two: Stand B 12."
-	if got := formatReadout(options.Options); got != want {
+	if got := formatReadout(options); got != want {
 		t.Fatalf("readout=%q", got)
 	}
 }
@@ -1036,7 +651,7 @@ func TestLaterSuccessfulSaveAppliesBinding(t *testing.T) {
 	next.Put("ptt_bind", bindingForKey('N'))
 	s.save(next, nil)
 	later := s.settingsDraft()
-	later.Put("gsx_hotfix_completed", true)
+	later.Put("start_minimized", true)
 	s.save(later, nil)
 	// A failed earlier write leaves the old PTT key active until the later save succeeds
 	s.finishSave(<-s.saves, errors.New("settings file busy"))
@@ -1044,7 +659,7 @@ func TestLaterSuccessfulSaveAppliesBinding(t *testing.T) {
 		t.Fatal("failed save changed the active binding")
 	}
 	s.finishSave(<-s.saves, nil)
-	if captureKey.Load() != 'N' || s.pttHeld || !config.Get[bool](s.cfg, "gsx_hotfix_completed") {
+	if captureKey.Load() != 'N' || s.pttHeld || !config.Get[bool](s.cfg, "start_minimized") {
 		t.Fatal("successful save left runtime settings stale")
 	}
 }
@@ -1102,80 +717,6 @@ func TestCapturedBindingSavesImmediately(t *testing.T) {
 	if !dialog.CloseRequested() || captureKey.Load() != 'N' || s.binding != nil {
 		t.Fatal("saved binding did not take effect and close the dialog")
 	}
-}
-
-type telemetrySim struct {
-	menuChoices
-	offline atomic.Bool
-}
-
-func (f *telemetrySim) Get(ctx context.Context, key string) (float64, error) {
-	// Let the test drop the transport while the telemetry goroutine is reading it.
-	if f.offline.Load() {
-		return 0, gsx.ErrDisconnected
-	}
-	return f.menuChoices.Get(ctx, key)
-}
-
-func TestTelemetryRunsWhileCommandLaneWaits(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	s := &state{ctx: ctx, cfg: config.Defaults(), done: make(chan struct{}), jobs: make(chan func(context.Context, *gsx.Session), 2),
-		debug: make(chan debugEvent, 16)}
-	s.debugEnabled.Store(true)
-	s.main = gui.NewTestWindow(t, gui.WindowCfg{State: s})
-	s.overlay, s.connected = true, true
-	s.menu = gsx.ParseMenu("Ramp\nJetway")
-	s.highlights = []menuHighlight{{page: s.menu, index: 0, until: time.Now().Add(time.Second)}}
-	go s.simulator()
-	t.Cleanup(func() {
-		cancel()
-		<-s.done
-	})
-
-	tr := &telemetrySim{}
-	s.jobs <- func(_ context.Context, session *gsx.Session) { session.Sim = tr }
-	// Hold a command open while watching for fresh telemetry readings.
-	started := make(chan struct{})
-	s.jobs <- func(ctx context.Context, _ *gsx.Session) {
-		close(started)
-		<-ctx.Done()
-	}
-	<-started
-	deadline := time.Now().Add(3 * time.Second)
-	var first *speedReading
-	for time.Now().Before(deadline) {
-		if reading := s.groundSpeed.Load(); reading != nil {
-			if first != nil && first != reading {
-				tr.offline.Store(true)
-				break
-			}
-			first = reading
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !tr.offline.Load() {
-		t.Fatal("command lane blocked telemetry")
-	}
-	for time.Now().Before(deadline) {
-		s.main.FrameFn()
-		if !s.connected {
-			if s.overlay || len(s.menu.Options) != 0 || len(s.highlights) != 0 || s.groundSpeed.Load() != nil {
-				t.Fatal("disconnect kept stale menu or telemetry")
-			}
-			var output strings.Builder
-			for len(s.debug) > 0 {
-				fmt.Fprintln(&output, (<-s.debug).line)
-			}
-			for _, want := range []string{"Waiting for GSX/Couatl to start", "Ground speed available", "SimConnect disconnected"} {
-				if strings.Count(output.String(), want) != 1 {
-					t.Errorf("expected one %q event, got:\n%s", want, output.String())
-				}
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("command lane blocked disconnect status")
 }
 
 func TestDebugDiagnosticsExcludeCredentialsAndTranscripts(t *testing.T) {

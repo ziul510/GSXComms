@@ -3,6 +3,7 @@ module github.com/ziul510/GSXCommsGo
 go 1.27.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/go-gui-org/go-gui v0.99.1
 	github.com/hajimehoshi/go-mp3 v0.3.4
 	github.com/yalue/onnxruntime_go v1.32.0 // ONNX Runtime API 28 matches the bundled DLL

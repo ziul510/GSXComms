@@ -29,14 +29,16 @@ func TestLiveSimConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sim.Close()
-	session := New(sim, Panel())
-	// The handshake can succeed before Couatl is ready in a loaded flight
-	ready, speed, err := session.Status(ctx)
+	speed, err := sim.GroundSpeed(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("SimConnect handshake succeeded. GSX ready=%v, groundspeed=%.1f kt", ready, speed)
-	if !ready {
-		t.Skip("GSX readiness requires a loaded flight")
+	altitude, err := sim.Altitude(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if _, _, err := sim.Location(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("SimConnect telemetry available. Ground speed %.1f kt, altitude %.0f ft, and aircraft location received", speed, altitude)
 }

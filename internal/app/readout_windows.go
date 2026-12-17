@@ -72,69 +72,72 @@ func readoutMatches(prefs config.Values, values ...string) bool {
 	return false
 }
 
-func (s *state) sayMenu(ctx context.Context, session *gsx.Session, prefs config.Values, onPresetQueued func()) bool {
-	log := func(sender, note string) { s.async(func() { s.log(sender, note) }) }
-	inPreset := onPresetQueued != nil
-	if !session.Connected() {
-		s.traceLevel("WARN", "TTS", "Menu readout blocked: SimConnect disconnected")
-		log("SYS", "SimConnect handshake required to read the GSX menu")
-		return false
-	}
+// Read the current Couatl page, then send it through the generation-bound audio queue
+func (s *state) sayMenu(ctx context.Context, generation uint64, prefs config.Values, onPresetQueued func()) error {
 	if !s.menuReaderReady() {
-		return false
+		return nil
 	}
-	// Couatl can still be replacing the panel after a selection
-	if since := time.Since(s.menuActivity); since < 4*time.Second {
-		if err := session.Sleep(ctx, 4*time.Second-since); err != nil {
-			return false
-		}
-	}
-	if !inPreset {
+	standalone := onPresetQueued == nil
+	scheduled := false
+	if standalone {
 		select {
-		// Reserve the reader through synthesis so repeated standalone requests don't pile up
 		case s.speaking <- struct{}{}:
 		default:
-			s.trace("TTS", "Menu readout already in progress")
-			log("SYS", "GSX menu readout is already in progress")
-			return false
+			s.async(func() { s.log("SYS", "GSX menu readout is already in progress") })
+			return nil
 		}
-	}
-	// Reuse the menu if it is already populated Open a temporary one only when needed
-	options := session.ReadMenu().Options
-	if len(options) == 0 {
-		menu, err := session.OpenMenuPage(ctx)
-		// Release the menu opened for readout before starting the slower speech work
-		_ = session.Release(ctx)
-		if err != nil {
-			if !inPreset {
+		defer func() {
+			// Once scheduled, the playback queue owns the standalone reservation
+			if !scheduled {
 				<-s.speaking
 			}
-			s.traceFailure("TTS", "Could not open the menu for readout", err)
-			log("ERR", err.Error())
-			return false
+		}()
+	}
+	if picked := s.actions.picked; picked != nil && picked.generation == generation {
+		// An acknowledgment can precede the patch that replaces the selected rows
+		wait, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, err := s.waitState(wait, generation, func(current gsx.RemoteSnapshot) bool {
+			return remotePage(current) != *picked
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("waiting for GSX to replace the selected menu: %w", err)
 		}
-		options = menu.Options
+	}
+	page, opened, err := s.menuFor(ctx, generation)
+	if err != nil {
+		return err
+	}
+	if opened && !manualMenu(page.Menu) {
+		if err := s.closeOwned(ctx, remotePage(page)); err != nil {
+			return err
+		}
+	}
+	options := make([]string, 0, len(page.Menu.Entries))
+	if page.Menu.Visible {
+		for _, entry := range page.Menu.Entries {
+			label := entry.Text
+			if entry.Disabled {
+				label += " unavailable"
+			}
+			options = append(options, label)
+		}
 	}
 	text := formatReadout(options)
-	if inPreset {
-		// Queue through the same window thread as the neighboring service acknowledgments
-		s.async(func() {
-			if config.Get[bool](s.cfg, config.MenuReadoutSetting) &&
-				s.queueAudio(playback{prefs: prefs, readout: text, readoutEntries: len(options), dry: true, ordered: true}, false) {
+	scheduled = true
+	s.async(func() {
+		if config.Get[bool](s.cfg, config.MenuReadoutSetting) && s.queueAudio(playback{
+			prefs: prefs, readout: text, readoutEntries: len(options), dry: true, ordered: !standalone,
+			gsxGeneration: &generation, readoutStandalone: standalone,
+		}, false) {
+			if !standalone {
 				onPresetQueued()
 			}
-		})
-		return true
-	}
-	// Synthesizing speech is slower than GSX polling, so give the simulator queue back now
-	go func() {
-		defer func() { <-s.speaking }()
-		if pcm, rate := s.synthesizeReadout(s.ctx, text, len(options)); len(pcm) > 0 {
-			// Queue readout audio behind waiting priority crew cues
-			s.queueAudio(playback{prefs: prefs, pcm: pcm, rate: rate, dry: true}, false)
+		} else if standalone {
+			<-s.speaking
 		}
-	}()
-	return true
+	})
+	return nil
 }
 
 func (s *state) menuReaderReady() bool {
@@ -156,11 +159,17 @@ func (s *state) synthesizeReadout(ctx context.Context, text string, entries int)
 	start := time.Now()
 	// Use the pinned revision as the worker signature so repeated readouts can reuse the model.
 	if err := s.reader.Load(ctx, m.Revision, m.Paths(s.dir), nil); err != nil {
+		if ctx.Err() != nil {
+			return nil, 0
+		}
 		s.traceFailure("TTS", "Could not load the Kokoro worker", err)
 		log("ERR", "GSX menu readout failed: "+err.Error())
 		return nil, 0
 	}
 	pcm, rate, err := s.reader.Synthesize(ctx, text)
+	if ctx.Err() != nil {
+		return nil, 0
+	}
 	if err != nil {
 		s.traceFailure("TTS", "Could not synthesize the menu readout", err)
 		log("ERR", "GSX menu readout failed: "+err.Error())
@@ -185,6 +194,9 @@ func (s *state) output(ctx context.Context, next playback) error {
 			return nil
 		}
 	}
+	if ctx.Err() != nil || !s.audioGenerationCurrent(next.gsxGeneration) {
+		return nil
+	}
 	var ready <-chan struct{}
 	if !next.dry && next.cue != "error" {
 		var release func()
@@ -206,8 +218,8 @@ func (s *state) output(ctx context.Context, next playback) error {
 	pcm := bytes.Clone(next.pcm)
 	mixRadio(pcm, gain, static, next.rate, channels)
 	waitForMute(ctx, ready)
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx.Err() != nil || !s.audioGenerationCurrent(next.gsxGeneration) {
+		return ctx.Err()
 	}
 	if s.debugEnabled.Load() {
 		seconds := float64(len(pcm)) / float64(2*next.rate*channels)
@@ -220,7 +232,7 @@ func (s *state) output(ctx context.Context, next playback) error {
 	return playPCMBuffer(ctx, config.Get[string](next.prefs, "output_device_name"), config.Get[string](next.prefs, "output_device_id"), pcm, next.rate, channels, false)
 }
 
-// Give prompt acquisitions time to mute without stalling crew playback
+// Bound the wait for the first watchdog scan before a selection or playback
 func waitForMute(ctx context.Context, ready <-chan struct{}) {
 	if ready == nil {
 		return
