@@ -36,7 +36,7 @@ Go,golang.org/x/image,v0.48.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d2050
 Go,golang.org/x/mobile,v0.0.0-20261117202452-47699113848a,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
 Go,golang.org/x/mod,v0.43.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
 Go,golang.org/x/sync,v0.25.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
-Go,golang.org/x/sys,v0.50.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
+Go,golang.org/x/sys,v0.51.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
 Go,golang.org/x/text,v0.45.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
 Go,golang.org/x/tools,v0.53.0,BSD-3-Clause,b3792d6bb619a36ff5203b15caf7b6b0d205013ae2f2850e855dee2685d2ed17
 Rust,bitflags,2.13.2,MIT OR Apache-2.0,2eba0728bb7cc9904c2f452baa7311b1a9645f2d73ad897e6c7d15740162f440
