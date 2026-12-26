@@ -216,7 +216,7 @@ func (crew *serviceCrew) equipmentFor(cue string) *crewEquipment {
 }
 
 // Some builds expose only the elapsed time and running state in statusText
-var equipmentTimerLine = regexp.MustCompile(`(?im)^[ \t]*[0-9]+:[0-5][0-9]:[0-5][0-9]\s+(running|stopped)\b`)
+var equipmentTimerLine = regexp.MustCompile(`(?im)^[ \t]*[0-9]+:[0-5][0-9]:[0-5][0-9]\s+(running|paused|stopped)\b`)
 
 // Only explicit attachment reports identify direction, never lifecycle phases
 func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
@@ -241,6 +241,11 @@ func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
 		switch label {
 		case "connected", "docked", "deployed":
 			return gsx.GPUConnected
+		case "in position":
+			// Stairs can reach the doors before their billing timer resumes
+			if service.ID == "OperateStairs" {
+				return gsx.GPUConnected
+			}
 		case "disconnected", "undocked", "retracted":
 			return gsx.GPUDisconnected
 		}
@@ -252,7 +257,7 @@ func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
 	// Only equipment timers measure attachment, other services bill work
 	if match := equipmentTimerLine.FindStringSubmatch(service.StatusText); match != nil && equipmentService(service.ID) {
 		// A stopped clock records past use only
-		if strings.EqualFold(match[1], "stopped") {
+		if !strings.EqualFold(match[1], "running") {
 			return gsx.GPUDisconnected
 		}
 		return gsx.GPUConnected

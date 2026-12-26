@@ -223,6 +223,21 @@ func TestCrewRejectsRetiredSnapshotBeforeWindowCatchesUp(t *testing.T) {
 	}
 }
 
+// At EDDF the stairs reported arrival while the previous charge stayed paused
+func TestStairsInPositionOverridesPausedTimer(t *testing.T) {
+	stairs := gsx.RemoteService{ID: "OperateStairs", StatusText: "0:11:37 paused $26"}
+	// The completed withdrawal can leave only the paused timer line
+	if equipmentReport(stairs) != gsx.GPUDisconnected {
+		t.Fatal("paused stairs timer counted as running")
+	}
+	stairs.Timer = gsx.GPUDisconnected
+	stairs.Detail.Phase = "in position"
+	// The current physical position outranks historical charges
+	if equipmentReport(stairs) != gsx.GPUConnected {
+		t.Fatal("stairs at the door were reported disconnected")
+	}
+}
+
 func TestCrewEquipmentStateRemainsUnknown(t *testing.T) {
 	s := &state{ctx: t.Context(), cfg: config.Defaults()}
 	for _, id := range []string{"GPU", "OperateJetways", "OperateStairs"} {
