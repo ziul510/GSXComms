@@ -276,7 +276,7 @@ func (s *state) toggleMenu() {
 }
 
 // Acknowledgment prevents a second click while the displayed page catches up
-func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, prefs config.Values) error {
+func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, prefs config.Values, gate func() error) error {
 	ref := remotePage(page)
 	if s.actions.picked != nil && *s.actions.picked == ref {
 		return gsx.ErrStaleState
@@ -303,6 +303,12 @@ func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, pr
 		}
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
+		// Flight and speech readiness can change during mute startup
+		if gate != nil {
+			if err := gate(); err != nil {
+				return err
+			}
+		}
 		err := s.remote.Pick(ctx, ref.generation, ref.revision, index)
 		if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
 			s.actions.picked, s.actions.owned = &ref, nil
@@ -364,7 +370,7 @@ func (s *state) selectMenuRow(page gsx.RemoteSnapshot, index int) {
 	prefs := s.cfg.Copy()
 	s.publishTransmissionPolicy()
 	s.enqueue(page.Generation, true, func(ctx context.Context) {
-		if err := s.pick(ctx, page, index, prefs); err != nil {
+		if err := s.pick(ctx, page, index, prefs, nil); err != nil {
 			s.reportRemote("Could not select the GSX menu item", err)
 			return
 		}

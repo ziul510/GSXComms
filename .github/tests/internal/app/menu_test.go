@@ -555,6 +555,44 @@ func TestTypedNumberUsesOriginalSlots(t *testing.T) {
 	}
 }
 
+// A hidden overlay still binds queued slot numbers to visible Couatl rows
+func TestHiddenOverlayNumberKeepsSubmittedPage(t *testing.T) {
+	for _, tc := range []struct{ name, title, vocabulary string }{
+		{name: "ramp", title: "Ramp"},
+		{name: "fuel", title: "Select refueling level"},
+		{name: "raw fuel number", title: "Select refueling level", vocabulary: `{"BOARDING":{"keywords":"boarding","bias_variants":"option 2"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := testCouatlState(t)
+			// Fuel matching falls back to raw input after a vocabulary rewrite
+			if tc.vocabulary != "" {
+				if err := os.WriteFile(filepath.Join(s.dir, "words.json"), []byte(tc.vocabulary), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.update(func(live *gsx.RemoteSnapshot) {
+				live.Menu = testPage(1, tc.title, "50%", "100%")
+			})
+			s.submit("option 2")
+			f.update(func(live *gsx.RemoteSnapshot) {
+				live.Menu = testPage(2, tc.title, "100%", "50%")
+			})
+			runQueued(t, s, s.jobs)
+			if got := f.recorded(); len(got) != 0 || !strings.Contains(strings.Join(s.lines, "\n"), gsx.ErrStaleState.Error()) {
+				t.Fatalf("replacement page was not rejected: calls=%v, log=%v", got, s.lines)
+			}
+		})
+	}
+	t.Run("no visible page", func(t *testing.T) {
+		s, f := testCouatlState(t)
+		s.submit("option 2")
+		runQueued(t, s, s.jobs)
+		if got := f.recorded(); !slices.Equal(got, []any{"open", 1}) {
+			t.Fatalf("number did not open and select a menu: %v", got)
+		}
+	})
+}
+
 func TestTypedReadoutPrecedesTransmissionGates(t *testing.T) {
 	s, _ := testCouatlState(t)
 	s.speechReady = false
@@ -699,7 +737,7 @@ func TestCouatlSelectionsWaitForMute(t *testing.T) {
 				})
 				go func() {
 					if tc.menu {
-						done <- s.pick(t.Context(), page, 0, s.cfg)
+						done <- s.pick(t.Context(), page, 0, s.cfg, s.transmissionGate)
 					} else {
 						done <- s.runService(t.Context(), page.Generation, s.cfg, "refueling", nil)
 					}
@@ -737,16 +775,106 @@ func TestCouatlSelectionsWaitForMute(t *testing.T) {
 	}
 }
 
+// Gate failures only close a current, non-manual page opened by the command
+func TestTemporaryMenuClosesOnTransmissionGate(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, title string
+		duringMute         bool
+		external, unknown  bool
+		change             func(*gsx.RemoteSnapshot)
+		want               []any
+	}{
+		{name: "number before mute", input: "option 1", want: []any{"open", "close"}},
+		{name: "label before mute", input: "inspect cabin", want: []any{"open", "close"}},
+		{name: "number during mute", input: "option 1", duringMute: true, want: []any{"open", "close"}},
+		{name: "label during mute", input: "inspect cabin", duringMute: true, want: []any{"open", "close"}},
+		{name: "external page", input: "option 1", duringMute: true, external: true},
+		{name: "manual page", input: "option 1", title: "Select refueling level", want: []any{"open"}},
+		{name: "replaced page", input: "option 1", duringMute: true, want: []any{"open"}, change: func(live *gsx.RemoteSnapshot) {
+			live.Menu = testPage(2, "Follow-up", "Continue")
+		}},
+		{name: "new prompt", input: "inspect cabin", duringMute: true, want: []any{"open"}, change: func(live *gsx.RemoteSnapshot) {
+			live.Prompt = &gsx.RemotePrompt{Token: 1, Title: "Stand"}
+		}},
+		{name: "unknown result", input: "inspect cabin", unknown: true, want: []any{"open", 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := testCouatlState(t)
+				s.cfg.Put("simulation_mode", false)
+				s.telemetryOnline.Store(true)
+				s.groundSpeed.Store(&speedReading{10, time.Now()})
+				page := testPage(1, "Ramp", "Inspect cabin")
+				// Fuel quantities belong to the pilot even on a newly opened page
+				if tc.title != "" {
+					page = testPage(1, tc.title, "50%")
+				}
+				f.open = func() {
+					f.update(func(live *gsx.RemoteSnapshot) { live.Menu = page })
+					// Set the gate after opening so the command can acquire the page
+					if !tc.duringMute && !tc.unknown {
+						s.groundSpeed.Store(&speedReading{80, time.Now()})
+					}
+				}
+				// Model an already visible page without giving the app ownership
+				if tc.external {
+					f.update(func(live *gsx.RemoteSnapshot) { live.Menu = page })
+				}
+				// A fast aircraft after an uncertain dispatch cannot justify a close
+				if tc.unknown {
+					f.pick = func(int) error {
+						s.groundSpeed.Store(&speedReading{80, time.Now()})
+						return gsx.ErrOutcomeUnknown
+					}
+				}
+				// Hold a fake watchdog open to change flight state during the wait
+				if tc.duringMute {
+					ready := make(chan struct{})
+					s.cfg.Put("mute_gsx_audio_during_crew_voice", true)
+					s.crewMute.window = &muteWindow{ready: ready, cancel: func() {}}
+					s.submit(tc.input)
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						s.runJob(t.Context(), <-s.jobs)
+					}()
+					synctest.Wait()
+					if s.crewMute.active != 1 {
+						t.Error("selection never waited for mute")
+					}
+					s.groundSpeed.Store(&speedReading{80, time.Now()})
+					// Replace the page or show a prompt while the pick is waiting
+					if tc.change != nil {
+						f.update(tc.change)
+					}
+					close(ready)
+					<-done
+					s.crewMute.Lock()
+					s.crewMute.stop()
+					s.crewMute.Unlock()
+					s.main.FrameFn()
+				} else {
+					s.submit(tc.input)
+					runQueued(t, s, s.jobs)
+				}
+				if got := f.recorded(); !slices.Equal(got, tc.want) {
+					t.Fatalf("calls=%v, want %v, log=%v", got, tc.want, s.lines)
+				}
+			})
+		})
+	}
+}
+
 // An accepted service row can have a recording even without a live service ID
 func TestMenuOnlyServiceSpeaksOnAcceptance(t *testing.T) {
 	s, f := testCouatlState(t)
 	page := f.update(func(live *gsx.RemoteSnapshot) {
 		live.Menu = testPage(1, "Additional Services", "Request Lavatory Service")
 	})
-	if err := s.pick(t.Context(), page, 0, s.cfg); err != nil {
-		t.Fatal(err)
-	}
-	s.main.FrameFn()
+	// Clicking a menu row still works when speech recognition is unavailable
+	s.speechReady = false
+	s.selectMenuRow(page, 0)
+	runQueued(t, s, s.answers)
 	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != "lavatory" {
 		t.Fatalf("expected one spoken lavatory reply, got %+v", s.audioQueue)
 	}
@@ -874,7 +1002,7 @@ func TestDirectionalEquipmentRows(t *testing.T) {
 		live.Menu = testPage(1, "Additional Services", "Retract Stairs")
 	})
 	// Use the actual pick path so only a successful selection can speak
-	if err := s.pick(t.Context(), page, 0, s.cfg); err != nil {
+	if err := s.pick(t.Context(), page, 0, s.cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	s.main.FrameFn()

@@ -330,6 +330,63 @@ func TestRemoteEquipmentTimers(t *testing.T) {
 	})
 }
 
+// A changed running flag can resolve an equipment request with no usable result
+func TestRemoteBillingLiftsOnlyItsServiceRepeatGuard(t *testing.T) {
+	port, accept := fakeCouatl(t)
+	remote := newRemote(func() int { return port }, time.Second)
+	runRemoteTest(t, remote)
+	conn := accept()
+	remoteTestWrite(t, conn, fakeRemoteHello)
+	remoteTestRead(t, conn, "")
+	remoteTestWrite(t, conn, `{"v":1,"type":"result","ok":true}`,
+		`{"v":1,"type":"snapshot","services":[{"id":"OperateStairs","canTrigger":true}],"billing":{"timers":[{"subService":"PassengerStairs","running":false}]}}`)
+	state := remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Ready })
+	trigger := func() error { return remote.Trigger(t.Context(), state.Generation, "OperateStairs") }
+	first := remoteTestCommand(trigger)
+	frame := remoteTestRead(t, conn, "service.trigger")
+	remoteTestWrite(t, conn, fmt.Sprintf(`{"v":1,"type":"result","id":%q}`, frame.ID))
+	if err := remoteTestCommandResult(t, first); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("missing result status = %v", err)
+	}
+	// A trailing menu patch confirms receipt even when billing is unchanged
+	bill := func(value string) {
+		t.Helper()
+		revision := remote.Snapshot().Menu.Revision
+		remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/billing","value":`+value+`}`,
+			`{"v":1,"type":"patch","path":"/menuShown","value":false}`)
+		remoteTestState(t, remote, func(s RemoteSnapshot) bool { return s.Menu.Revision > revision })
+	}
+	// Bound a duplicate call if it unexpectedly reaches the wire
+	guarded := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := remote.Trigger(ctx, state.Generation, "OperateStairs"); !errors.Is(err, ErrServiceUnavailable) {
+			t.Fatalf("duplicate stairs request = %v", err)
+		}
+	}
+	// Missing or invalid flags and unchanged or unrelated timers cannot confirm it
+	for _, value := range []string{
+		`{"timers":[{"subService":"Jetway","running":true}]}`,
+		`{"timers":[{"subService":"PassengerStairs","running":"true"}]}`,
+		`null`,
+		`{"timers":[{"subService":"PassengerStairs","running":false,"elapsed":10}]}`,
+	} {
+		bill(value)
+		guarded()
+	}
+	bill(`{"timers":[{"subService":"PassengerStairs","running":true}]}`)
+	next := remoteTestCommand(trigger)
+	frame = remoteTestRead(t, conn, "service.trigger")
+	// Even an authoritative update cannot release an in-flight request
+	bill(`{"timers":[{"subService":"PassengerStairs","running":false}]}`)
+	guarded()
+	remoteTestResult(t, conn, frame.ID)
+	if err := remoteTestCommandResult(t, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteGPUConnectionDetail(t *testing.T) {
 	port, accept := fakeCouatl(t)
 	remote := newRemote(func() int { return port }, time.Second)

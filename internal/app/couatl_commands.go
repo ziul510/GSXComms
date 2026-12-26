@@ -47,7 +47,8 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 	}
 	prefs := s.cfg.Copy()
 	displayed, overlay := s.live, s.overlay
-	generation := s.remote.Snapshot().Generation
+	submitted := s.remote.Snapshot()
+	generation := submitted.Generation
 	s.publishTransmissionPolicy()
 	answer := s.presetWaiting.Load()
 	s.enqueue(generation, answer, func(ctx context.Context) {
@@ -91,16 +92,25 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 			fuelText := raw
 			if numbered {
 				fuelText = text
+			}
+			// FuelChoice can parse a raw slot even when vocabulary changed it
+			_, rawNumber := commands.Number(raw)
+			_, explicitRawNumber := commands.ExplicitNumber(raw)
+			if numbered || rawNumber || explicitRawNumber {
+				// Use the overlay's rows or the visible remote page at submission
 				if overlay {
 					page = displayed
-					if remotePage(page) != remotePage(live) {
-						fail(gsx.ErrStaleState)
-						return
-					}
+				} else if submitted.Menu.Visible {
+					page = submitted
+				}
+				// A replacement fuel page can assign the same slot another quantity
+				if remotePage(page) != remotePage(live) {
+					fail(gsx.ErrStaleState)
+					return
 				}
 			}
 			if index := live.Menu.FuelChoice(fuelText); index >= 0 {
-				if err := s.pick(ctx, page, index, prefs); err != nil {
+				if err := s.pick(ctx, page, index, prefs, s.transmissionGate); err != nil {
 					fail(err)
 				} else {
 					log("GSX", fmt.Sprintf("Fuel option %d accepted", index+1))
@@ -109,7 +119,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 				fail(errNoMenuMatch)
 			}
 		case numbered && overlay && (bareNumber || action.Kind != "preset"):
-			if err := s.pick(ctx, displayed, index, prefs); err != nil {
+			if err := s.pick(ctx, displayed, index, prefs, s.transmissionGate); err != nil {
 				fail(err)
 			} else {
 				log("GSX", fmt.Sprintf("Menu item %d accepted", index+1))
@@ -121,20 +131,23 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 			// Free text stays in the dedicated prompt field
 			fail(errFollowup)
 		case numbered && action.Kind == "menu":
-			page := live
-			if !answer {
+			page, opened := live, false
+			// A numbered answer belongs to the visible page the pilot addressed
+			if submitted.Menu.Visible {
+				if !currentMenuTarget(live, remotePage(submitted)) {
+					fail(gsx.ErrStaleState)
+					return
+				}
+				page = submitted
+			} else if !answer {
 				var err error
-				page, _, err = s.menuFor(ctx, generation)
+				page, opened, err = s.menuFor(ctx, generation)
 				if err != nil {
 					fail(err)
 					return
 				}
 			}
-			if err := s.transmissionGate(); err != nil {
-				fail(err)
-				return
-			}
-			if err := s.pick(ctx, page, index, prefs); err != nil {
+			if err := s.pickMenuCommand(ctx, page, index, prefs, opened); err != nil {
 				fail(err)
 			} else if !answer {
 				log("GSX", fmt.Sprintf("Menu item %d accepted", index+1))
@@ -148,7 +161,7 @@ func (s *state) submitCommand(input string, localSpeech bool) {
 					return
 				}
 				if index := matchMenuRow(live.Menu, text, true); index >= 0 {
-					if err := s.pick(ctx, live, index, prefs); err != nil {
+					if err := s.pick(ctx, live, index, prefs, s.transmissionGate); err != nil {
 						fail(err)
 					}
 					return
@@ -433,6 +446,23 @@ func matchMenuRow(menu gsx.RemoteMenu, text string, fuzzy bool) int {
 	return -1
 }
 
+// Keep the same gate and cleanup before and after waiting for mute
+func (s *state) pickMenuCommand(ctx context.Context, page gsx.RemoteSnapshot, index int, prefs config.Values, opened bool) error {
+	gate := func() error {
+		err := s.transmissionGate()
+		// Only a local gate rejection is safe to undo on a temporary page
+		if err != nil && opened {
+			return errors.Join(err, s.closeOwned(ctx, remotePage(page)))
+		}
+		return err
+	}
+	// Avoid starting the watchdog when the command is already blocked
+	if err := gate(); err != nil {
+		return err
+	}
+	return s.pick(ctx, page, index, prefs, gate)
+}
+
 // Match a visible label, with one guarded navigation into Additional Services
 func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs config.Values, text string, fuzzy bool, aliases ...string) (gsx.RemoteSnapshot, error) {
 	page, opened, err := s.menuFor(ctx, generation)
@@ -458,10 +488,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs conf
 	if index < 0 && !manualMenu(page.Menu) {
 		next := matchMenuRow(page.Menu, "additional services", false)
 		if next >= 0 {
-			if err := s.transmissionGate(); err != nil {
-				return page, err
-			}
-			if err := s.pick(ctx, page, next, prefs); err != nil {
+			if err := s.pickMenuCommand(ctx, page, next, prefs, opened); err != nil {
 				return page, err
 			}
 			previous := page.Menu
@@ -485,10 +512,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs conf
 		if navigated && !opened && !manualMenu(page.Menu) {
 			for _, entry := range page.Menu.Entries {
 				if !entry.Disabled && strings.Join(commands.Tokens(entry.Text), " ") == "back" {
-					if err := s.transmissionGate(); err != nil {
-						return page, err
-					}
-					if err := s.pick(ctx, page, entry.Index, prefs); err != nil {
+					if err := s.pickMenuCommand(ctx, page, entry.Index, prefs, false); err != nil {
 						return page, err
 					}
 					return page, errNoMenuMatch
@@ -502,10 +526,7 @@ func (s *state) pickMenuLabel(ctx context.Context, generation uint64, prefs conf
 		}
 		return page, errNoMenuMatch
 	}
-	if err := s.transmissionGate(); err != nil {
-		return page, err
-	}
-	if err := s.pick(ctx, page, index, prefs); err != nil {
+	if err := s.pickMenuCommand(ctx, page, index, prefs, opened); err != nil {
 		return page, err
 	}
 	s.async(func() { s.log("GSX", fmt.Sprintf("Menu item %d accepted", index+1)) })
@@ -554,7 +575,7 @@ func (s *state) pickOperator(ctx context.Context, page gsx.RemoteSnapshot, prefs
 	if err := s.transmissionGate(); err != nil {
 		return false, err
 	}
-	err := s.pick(ctx, page, index, prefs)
+	err := s.pick(ctx, page, index, prefs, s.transmissionGate)
 	if err == nil || errors.Is(err, gsx.ErrOutcomeUnknown) {
 		s.actions.operator = &operatorAttempt{page.Generation, page.Menu}
 	}

@@ -376,6 +376,13 @@ func (r *Remote) applyPatch(path string, data []byte) error {
 		if maps.Equal(timers, r.state.timers) {
 			return nil
 		}
+		// Only a valid running state for the requested equipment can lift its guard
+		for id, attempt := range r.serviceAttempts {
+			// Missing or invalid running flags cannot confirm an equipment change
+			if running := timers[id]; running != GPUConnectionUnknown && running != attempt.timerBefore {
+				attempt.observed = true
+			}
+		}
 		r.state.timers = timers
 		r.state.ServicesRevision++
 		servicesChanged = true

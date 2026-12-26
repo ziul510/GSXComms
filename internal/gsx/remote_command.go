@@ -58,9 +58,10 @@ type remoteCommand struct {
 
 // remoteServiceAttempt protects one service until the next authoritative update
 type remoteServiceAttempt struct {
-	observed   bool
-	inFlight   bool
-	retryAfter time.Time
+	observed    bool
+	inFlight    bool
+	retryAfter  time.Time
+	timerBefore RemoteGPUConnection
 }
 
 // Give an accepted request time to publish state before a repeated explicit request
@@ -86,6 +87,8 @@ func (r *Remote) Trigger(ctx context.Context, generation uint64, serviceID strin
 			r.serviceAttempts = make(map[string]*remoteServiceAttempt)
 		}
 		attempt.inFlight = true
+		// Keep the comparison even if an intervening patch omits the timer
+		attempt.timerBefore = state.timers[serviceID]
 		r.serviceAttempts[serviceID] = attempt
 		return map[string]string{"service": serviceID}, nil
 	})
