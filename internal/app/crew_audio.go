@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -214,6 +215,9 @@ func (crew *serviceCrew) equipmentFor(cue string) *crewEquipment {
 	return crew.equipment[cue]
 }
 
+// Some builds expose only the elapsed time and running state in statusText
+var equipmentTimerLine = regexp.MustCompile(`(?im)^[ \t]*[0-9]+:[0-5][0-9]:[0-5][0-9]\s+(running|stopped)\b`)
+
 // Only explicit attachment reports identify direction, never lifecycle phases
 func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
 	// Structured reports take precedence over display text
@@ -240,6 +244,18 @@ func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
 		case "disconnected", "undocked", "retracted":
 			return gsx.GPUDisconnected
 		}
+	}
+	// A running timer indicates use even when the operation is available
+	if service.Timer != "" {
+		return service.Timer
+	}
+	// Only equipment timers measure attachment, other services bill work
+	if match := equipmentTimerLine.FindStringSubmatch(service.StatusText); match != nil && equipmentService(service.ID) {
+		// A stopped clock records past use only
+		if strings.EqualFold(match[1], "stopped") {
+			return gsx.GPUDisconnected
+		}
+		return gsx.GPUConnected
 	}
 	return gsx.GPUConnectionUnknown
 }

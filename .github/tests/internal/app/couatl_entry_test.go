@@ -116,7 +116,12 @@ func TestDesktopCommandsUseCouatlRemote(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if err := send("snapshot", map[string]any{"services": []map[string]any{
+		// A loaded gate can offer deboarding with equipment already in use
+		if err := send("snapshot", map[string]any{"billing": map[string]any{"timers": []map[string]any{
+			{"subService": "PassengerStairs", "running": true},
+		}}, "services": []map[string]any{
+			{"id": "Deboarding", "state": "available", "canTrigger": true},
+			{"id": "OperateStairs", "displayName": "Stairs", "state": "available", "canTrigger": true},
 			{"id": "Boarding", "state": "available", "canTrigger": true},
 			{"id": "GPU", "state": "unavailable", "canTrigger": false},
 		}}); err != nil {
@@ -171,7 +176,15 @@ func TestDesktopCommandsUseCouatlRemote(t *testing.T) {
 			t.Fatalf("no Couatl command for %s", verb)
 		}
 	}
-	wait("ready", func() bool { return s.live.Ready && len(s.live.Services) == 2 })
+	wait("ready", func() bool { return s.live.Ready && len(s.live.Services) == 4 })
+	// No command or crew reply belongs to the initial subscription
+	if len(wire) != 0 || len(s.audioQueue) != 0 {
+		t.Fatal("connection initiated an action")
+	}
+	// Billing and service availability describe different states
+	if status := serviceStatus(s.live.Services["OperateStairs"]); status != "Stairs available · connected" {
+		t.Fatalf("stairs baseline = %q", status)
+	}
 	s.submit("request GPU")
 	wait("service unavailable", func() bool {
 		return strings.Contains(strings.Join(s.lines, "\n"), "cannot be requested now")

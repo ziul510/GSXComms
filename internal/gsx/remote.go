@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -327,6 +328,8 @@ func (r *Remote) applyBaseline(s *remoteSession, frame remoteFrame) {
 	r.state.Menu.Visible = frame.MenuShown
 	r.state.Menu.replace(frame.Menu)
 	r.setPromptLocked(frame.Prompt)
+	// Reconnects must not inherit timers from the previous aircraft
+	r.state.timers = equipmentTimers(frame.Billing)
 	r.setServicesLocked(frame.Services)
 	r.publishLocked(true, true)
 }
@@ -361,6 +364,21 @@ func (r *Remote) applyPatch(path string, data []byte) error {
 			return err
 		}
 		r.setPromptLocked(prompt)
+	// Billing can change while the service stays available
+	case "/billing":
+		value, err := decodeRemotePatch[json.RawMessage](data)
+		// Reject malformed envelopes like other patch types
+		if err != nil {
+			return err
+		}
+		timers := equipmentTimers(value)
+		// Elapsed time and price changes do not indicate new actions
+		if maps.Equal(timers, r.state.timers) {
+			return nil
+		}
+		r.state.timers = timers
+		r.state.ServicesRevision++
+		servicesChanged = true
 	case "/services":
 		services, err := decodeRemotePatch[[]RemoteService](data)
 		if err != nil {

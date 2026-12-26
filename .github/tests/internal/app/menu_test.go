@@ -808,6 +808,8 @@ func TestEquipmentRepliesFollowReports(t *testing.T) {
 		{"GPU", "gpu", `{"connected":true,"phase":{}}`, "Disconnected"},
 		{"OperateJetways", "jetway", `{"docked":true}`, ""},
 		{"OperateStairs", "stairs", `{"deployed":true}`, ""},
+		{"OperateStairs", "stairs", `{}`, "0:02:38 running $21"},
+		{"OperateJetways", "jetway", `{}`, "0:00:03 running $100"},
 		{"OperateStairs", "stairs", `{"phase":"deployed","connected":"false"}`, ""},
 		{"OperateJetways", "jetway", `{}`, "Jetway docked\n0:04:31 running $214"},
 	} {

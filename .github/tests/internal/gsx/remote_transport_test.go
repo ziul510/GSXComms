@@ -305,6 +305,31 @@ func TestRemoteRepeatGuardWaitsForTheRequestedService(t *testing.T) {
 	}
 }
 
+// Billing patches replace timer state independently of service availability
+func TestRemoteEquipmentTimers(t *testing.T) {
+	port, accept := fakeCouatl(t)
+	remote := newRemote(func() int { return port }, time.Second)
+	runRemoteTest(t, remote)
+	conn := accept()
+	remoteTestWrite(t, conn, fakeRemoteHello)
+	remoteTestRead(t, conn, "")
+	remoteTestWrite(t, conn,
+		`{"v":1,"type":"result","ok":true}`,
+		`{"v":1,"type":"snapshot","services":[{"id":"OperateJetways"},{"id":"OperateStairs"},{"id":"GPU"}]}`,
+		`{"v":1,"type":"patch","path":"/billing","value":{"timers":[{"subService":"PassengerBus","running":true},{"subService":"Jetway","running":true},{"subService":"PassengerStairs","running":false},{"subService":"GPU","running":"false"}]}}`)
+	state := remoteTestState(t, remote, func(s RemoteSnapshot) bool {
+		return s.Services["OperateJetways"].Timer == GPUConnected
+	})
+	// False means stopped, while unexpected types leave attachment unknown
+	if state.Services["OperateStairs"].Timer != GPUDisconnected || state.Services["GPU"].Timer != GPUConnectionUnknown {
+		t.Fatalf("unexpected equipment timers: %v", state.timers)
+	}
+	remoteTestWrite(t, conn, `{"v":1,"type":"patch","path":"/billing","value":null}`)
+	remoteTestState(t, remote, func(s RemoteSnapshot) bool {
+		return s.Ready && s.Services["OperateJetways"].Timer == GPUConnectionUnknown
+	})
+}
+
 func TestRemoteGPUConnectionDetail(t *testing.T) {
 	port, accept := fakeCouatl(t)
 	remote := newRemote(func() int { return port }, time.Second)

@@ -27,6 +27,7 @@ type RemoteSnapshot struct {
 	Prompt           *RemotePrompt
 	Services         map[string]RemoteService
 	ServicesRevision uint64
+	timers           map[string]RemoteGPUConnection
 }
 
 // RemoteMenu pairs the current page with its live visibility and revision
@@ -67,6 +68,8 @@ type RemoteService struct {
 	StatusText   string                 `json:"statusText"`
 	Progress     *RemoteServiceProgress `json:"progress"`
 	Detail       RemoteServiceDetail    `json:"detail"`
+	// Couatl sends equipment billing separately from the service list
+	Timer RemoteGPUConnection `json:"-"`
 }
 
 // Equal compares service values across independently decoded state updates
@@ -163,11 +166,13 @@ func (state RemoteSnapshot) clone() RemoteSnapshot {
 	}
 	state.Services = maps.Clone(state.Services)
 	for id, service := range state.Services {
+		// Join independent patches only on the caller's copy of the services
+		service.Timer = state.timers[id]
 		if service.Progress != nil {
 			progress := *service.Progress
 			service.Progress = &progress
-			state.Services[id] = service
 		}
+		state.Services[id] = service
 	}
 	return state
 }
@@ -190,6 +195,35 @@ type remoteFrame struct {
 	MenuShown    bool              `json:"menuShown"`
 	Prompt       *remoteWirePrompt `json:"prompt"`
 	Services     []RemoteService   `json:"services"`
+	Billing      json.RawMessage   `json:"billing"`
+}
+
+// GSX bills manual equipment use from attachment until dismissal
+func equipmentTimers(data json.RawMessage) map[string]RemoteGPUConnection {
+	var billing struct {
+		Timers []struct {
+			SubService string
+			Running    RemoteGPUConnection
+		}
+	}
+	// Billing is optional and malformed data must not retire the connection
+	if json.Unmarshal(data, &billing) != nil {
+		return nil
+	}
+	result := make(map[string]RemoteGPUConnection)
+	// Ignore passenger buses and other unrelated charges
+	for _, timer := range billing.Timers {
+		// Billing names differ from trigger IDs for stairs and jetways
+		switch timer.SubService {
+		case "PassengerStairs":
+			result["OperateStairs"] = timer.Running
+		case "Jetway", "Jetways":
+			result["OperateJetways"] = timer.Running
+		case "GPU":
+			result["GPU"] = timer.Running
+		}
+	}
+	return result
 }
 
 // remoteWireMenu keeps the menu fields needed for rendering and wire indices
