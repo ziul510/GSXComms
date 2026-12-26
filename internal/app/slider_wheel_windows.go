@@ -5,8 +5,11 @@ package app
 
 import (
 	"math"
+	"reflect"
 	"time"
 	"unsafe"
+
+	"github.com/go-gui-org/go-gui/gui"
 )
 
 var systemParametersInfo = user.NewProc("SystemParametersInfoW")
@@ -45,4 +48,26 @@ func (w *sliderWheel) add(now time.Time, scrollY float32, lines uint32) int {
 	total := w.units + units
 	w.units, w.at = total%unitsPerDetent, now
 	return total / unitsPerDetent
+}
+
+// go-gui v0.101.0 has no public hook for wheel events consumed at a bound.
+// Wrap its private handler after the slider's layout hook has installed it.
+// Leave the native handler in place if go-gui changes the expected fields.
+func observeSliderWheel(shape *gui.Shape, observe func(gui.EventCtx)) {
+	events := reflect.ValueOf(shape).Elem().FieldByName("events")
+	if !events.IsValid() || events.Kind() != reflect.Pointer || events.IsNil() || events.Elem().Kind() != reflect.Struct {
+		return
+	}
+	scroll := events.Elem().FieldByName("OnMouseScroll")
+	if !scroll.IsValid() || scroll.Type() != reflect.TypeFor[func(gui.EventCtx)]() || scroll.IsNil() {
+		return
+	}
+	handler := (*func(gui.EventCtx))(scroll.Addr().UnsafePointer())
+	original := *handler
+	*handler = func(ctx gui.EventCtx) {
+		original(ctx)
+		if ctx.Event.IsHandled {
+			observe(ctx)
+		}
+	}
 }

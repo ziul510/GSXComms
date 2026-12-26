@@ -564,9 +564,10 @@ func (s *state) openSettings() {
 			})))
 		}
 		slider := func(key, label string, minv, maxv, step float32) {
+			valueAtLayout := float32(config.Get[float64](draft, key))
 			control := gui.Slider(gui.SliderCfg{
 				ID: key, A11YCfg: gui.A11YCfg{A11YLabel: label}, Min: minv, Max: maxv, Step: step,
-				Value: float32(config.Get[float64](draft, key)), Sizing: gui.FillFixed, Height: 16,
+				Value: valueAtLayout, Sizing: gui.FillFixed, Height: 16,
 				Size: 4, ThumbSize: 16, SizeBorder: gui.NoBorder, Radius: gui.NoRadius,
 				Padding: gui.NoPadding, Color: bg, ColorLeft: accent, ColorThumb: ink,
 				OnChange: func(v float32, ctx gui.EventCtx) {
@@ -610,6 +611,20 @@ func (s *state) openSettings() {
 				Content: []gui.View{gui.Row(gui.ContainerCfg{
 					Sizing: gui.FillFixed, Height: 16, Padding: gui.PadVH(0, 6), SizeBorder: gui.NoBorder,
 					Content: []gui.View{control},
+					AmendLayout: func(ctx gui.EventCtx) {
+						if valueAtLayout != minv && valueAtLayout != maxv {
+							return
+						}
+						observeSliderWheel(ctx.Layout.Children[0].Shape, func(wheelCtx gui.EventCtx) {
+							e := wheelCtx.Event
+							if e.ScrollPrecise || e.Modifiers != gui.ModNone {
+								return
+							}
+							if (valueAtLayout == minv && e.ScrollY < 0) || (valueAtLayout == maxv && e.ScrollY > 0) {
+								delete(wheel, key)
+							}
+						})
+					},
 				})},
 			})}))
 		}
