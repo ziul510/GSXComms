@@ -79,18 +79,30 @@ func (service RemoteService) Equal(other RemoteService) bool {
 // RemoteServiceDetail retains the GPU signal without depending on other service data
 type RemoteServiceDetail struct {
 	Connected RemoteGPUConnection `json:"connected,omitempty"`
+	// Optional equipment flags use the same strict boolean decoder as GPU
+	Docked   RemoteGPUConnection `json:"docked,omitempty"`
+	Deployed RemoteGPUConnection `json:"deployed,omitempty"`
+	Phase    string              `json:"phase,omitempty"`
 }
 
 // Keep the subscription alive when optional service detail is not an object
 func (detail *RemoteServiceDetail) UnmarshalJSON(data []byte) error {
 	type wireDetail RemoteServiceDetail
-	var value wireDetail
+	// Free-form phases may be objects, only strings can describe attachment
+	var value struct {
+		wireDetail
+		Phase json.RawMessage `json:"phase"`
+	}
 	if len(data) != 0 && data[0] == '{' {
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
 		}
 	}
-	*detail = RemoteServiceDetail(value)
+	*detail = RemoteServiceDetail(value.wireDetail)
+	// Ignore unexpected optional types without dropping the subscription
+	if len(value.Phase) > 0 && value.Phase[0] == '"' {
+		return json.Unmarshal(value.Phase, &detail.Phase)
+	}
 	return nil
 }
 

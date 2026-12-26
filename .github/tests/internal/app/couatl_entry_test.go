@@ -301,7 +301,8 @@ func TestDesktopGPUAudioAcrossCouatlReconnect(t *testing.T) {
 	waitDesktopCouatl(t, s, "GPU request acknowledgement", func() bool {
 		return strings.Contains(strings.Join(s.lines, "\n"), "request accepted")
 	})
-	checkCues()
+	// The acknowledgement must not depend on another service patch
+	checkCues(gpuConnectCue)
 
 	patch(first, services("performing", attached, "performing", "10%"))
 	checkCues(gpuConnectCue)

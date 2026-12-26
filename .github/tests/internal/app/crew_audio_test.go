@@ -41,7 +41,7 @@ func TestCrewMuteDoesNotBlockMenuOrPlayback(t *testing.T) {
 		if playbackReady != ready {
 			t.Fatal("menu and playback should share the pending watchdog")
 		}
-		waitForMute(t.Context(), playbackReady)
+		waitForMute(t.Context(), playbackReady, 100*time.Millisecond)
 		if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
 			t.Fatalf("playback blocked for %s", elapsed)
 		}

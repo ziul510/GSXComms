@@ -4,6 +4,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -35,7 +36,9 @@ type playback struct {
 
 func (s *state) randomizeVoice() {
 	// A fresh crew starts without estimates from the previous crew
-	clear(s.serviceCrew.estimates)
+	for _, equipment := range s.serviceCrew.equipment {
+		equipment.estimate = gsx.GPUConnectionUnknown
+	}
 	s.crewVoice = []string{"female", "male"}[rand.IntN(2)]
 	s.log("SYS", "Crew voice selected: "+s.crewVoice)
 }
@@ -166,12 +169,17 @@ func (s *state) finishPlayback(request playback) {
 }
 
 type serviceCrew struct {
-	services      map[string]gsx.RemoteService // UI thread only
-	gpuConnection gsx.RemoteGPUConnection      // UI thread only
-	gpuEstimated  bool                         // UI thread only, during this connection
-	estimates     map[string]bool              // UI thread only, until crew refresh
-	generation    uint64                       // audioMu
-	ready         bool                         // audioMu
+	services   map[string]gsx.RemoteService // UI thread only
+	equipment  map[string]*crewEquipment    // UI thread only
+	generation uint64                       // audioMu
+	ready      bool                         // audioMu
+}
+
+// Keep physical reports separate from the last accepted toggle for each crew
+type crewEquipment struct {
+	reported       gsx.RemoteGPUConnection
+	estimate       gsx.RemoteGPUConnection
+	spokenRevision uint64
 }
 
 const (
@@ -197,56 +205,118 @@ func serviceRecording(id string) string {
 	}
 }
 
+// Share equipment history between service triggers and menu-only aliases
+func (crew *serviceCrew) equipmentFor(cue string) *crewEquipment {
+	// All three start unknown, including on menu-only connections
+	if crew.equipment == nil {
+		crew.equipment = map[string]*crewEquipment{"gpu": {}, "jetway": {}, "stairs": {}}
+	}
+	return crew.equipment[cue]
+}
+
+// Only explicit attachment reports identify direction, never lifecycle phases
+func equipmentReport(service gsx.RemoteService) gsx.RemoteGPUConnection {
+	// Structured reports take precedence over display text
+	switch {
+	case service.Detail.Connected != "":
+		return service.Detail.Connected
+	case service.ID == "OperateJetways" && service.Detail.Docked != "":
+		return service.Detail.Docked
+	case service.ID == "OperateStairs" && service.Detail.Deployed != "":
+		return service.Detail.Deployed
+	}
+	// Couatl can append a billing timer below the status line
+	for _, text := range []string{service.Detail.Phase, service.StatusText, service.StateText} {
+		line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+		// Some status lines include the equipment name before the state
+		label := strings.ToLower(strings.TrimSpace(line))
+		if name, state, ok := strings.Cut(label, " "); ok && serviceRecording(name) == serviceRecording(service.ID) {
+			label = state
+		}
+		// Exact labels exclude pending actions and negated phrases
+		switch label {
+		case "connected", "docked", "deployed":
+			return gsx.GPUConnected
+		case "disconnected", "undocked", "retracted":
+			return gsx.GPUDisconnected
+		}
+	}
+	return gsx.GPUConnectionUnknown
+}
+
+// Use the same directional recordings for acknowledgements and native actions
+func equipmentCue(cue string, target gsx.RemoteGPUConnection) string {
+	// Only a positive target selects the connect recording
+	if target == gsx.GPUConnected {
+		return cue + "-connect"
+	}
+	return cue + "-disconnect"
+}
+
 // Reply on acceptance, with GPU observations taking priority over estimates
-func (s *state) acknowledgeService(prefs config.Values, before gsx.RemoteSnapshot, id string) {
+func (s *state) acknowledgeService(prefs config.Values, before gsx.RemoteSnapshot, id string, target gsx.RemoteGPUConnection) {
 	current := s.remote.Snapshot()
 	if current.Generation != before.Generation || !current.Ready {
 		return
 	}
 	cue := serviceRecording(id)
-	crew := &s.serviceCrew
-	switch cue {
-	case "gpu":
+	// An accepted toggle deserves a reply even if no further patch arrives
+	if equipment := s.serviceCrew.equipmentFor(cue); equipment != nil {
 		// A report may already be on the socket while its UI update is pending
-		if crew.gpuConnection != gsx.GPUConnectionUnknown ||
-			before.Services["GPU"].Detail.Connected != gsx.GPUConnectionUnknown ||
-			current.Services["GPU"].Detail.Connected != gsx.GPUConnectionUnknown {
+		if equipment.spokenRevision > before.ServicesRevision {
 			return
 		}
-		crew.gpuEstimated = true
-		fallthrough
-	case "jetway", "stairs":
-		if crew.estimates == nil {
-			crew.estimates = make(map[string]bool)
+		prior := equipmentReport(before.Services[id])
+		latest := equipmentReport(current.Services[id])
+		// A changed report is the result, not the starting point for another toggle
+		switch {
+		case latest != "" && latest != prior:
+			target = latest
+		case target == "":
+			// Without a live flag, prefer an intervening request to an older report
+			prior = cmp.Or(prior, equipment.estimate, equipment.reported)
+			target = gsx.GPUConnected
+			// An attached unit will be dismissed by the toggle
+			if prior == gsx.GPUConnected {
+				target = gsx.GPUDisconnected
+			}
 		}
-		connected := !crew.estimates[cue]
-		crew.estimates[cue] = connected
-		if connected {
-			cue += "-connect"
-		} else {
-			cue += "-disconnect"
-		}
+		equipment.estimate = target
+		cue = equipmentCue(cue, target)
 	}
 	s.queueCue(prefs, cue, false, &before.Generation)
 }
 
 // Keep the last known state through sparse updates without guessing a transition
-func (crew *serviceCrew) observeGPU(service gsx.RemoteService) string {
-	connection := service.Detail.Connected
-	if connection == gsx.GPUConnectionUnknown || connection == crew.gpuConnection {
-		return ""
+func (equipment *crewEquipment) observe(service, before gsx.RemoteService, revision uint64, baseline bool) bool {
+	connection := equipmentReport(service)
+	// Missing detail leaves the last observation intact
+	if connection == "" {
+		return false
 	}
-	previous := crew.gpuConnection
-	crew.gpuConnection = connection
+	// Repeated status patches can carry unrelated progress changes
+	if connection == equipment.reported {
+		// A fresh report after a gap supersedes any intervening estimate
+		if equipmentReport(before) == "" {
+			equipment.estimate = gsx.GPUConnectionUnknown
+		}
+		return false
+	}
+	previous := equipment.reported
+	equipment.reported = connection
+	estimated := equipment.estimate
+	equipment.estimate = gsx.GPUConnectionUnknown
+	// A reconnect or a confirmation of an accepted action needs no second reply
+	if baseline || estimated == connection {
+		return false
+	}
 	// A first report can confirm a new connection as the service begins
 	if previous == gsx.GPUConnectionUnknown &&
-		(crew.gpuEstimated || connection != gsx.GPUConnected || service.State != "performing" || crew.services["GPU"].State == "performing") {
-		return ""
+		(estimated != "" || connection != gsx.GPUConnected || service.State != "performing" || before.State == "performing") {
+		return false
 	}
-	if connection == gsx.GPUConnected {
-		return gpuConnectCue
-	}
-	return gpuDisconnectCue
+	equipment.spokenRevision = revision
+	return true
 }
 
 // Check the socket state even if the window is still processing older updates
@@ -290,28 +360,23 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 	}
 	generationChanged := s.setAudioGeneration(snapshot.Generation, ready)
 	previous := s.serviceCrew.services
+	// Reports belong to one socket, estimates survive until the crew refreshes
+	if !ready || generationChanged {
+		// Discard the previous session's attachment evidence for every unit
+		for _, equipment := range s.serviceCrew.equipment {
+			equipment.reported = gsx.GPUConnectionUnknown
+			equipment.spokenRevision = 0
+		}
+	}
 	if !ready {
 		s.serviceCrew.services = nil
-		s.serviceCrew.gpuConnection = gsx.GPUConnectionUnknown
-		s.serviceCrew.gpuEstimated = false
 		return
 	}
 	// Establish a silent baseline if the service array was previously absent
-	if generationChanged || update.Baseline || previous == nil {
-		s.serviceCrew.services = snapshot.Services
-		connection := snapshot.Services["GPU"].Detail.Connected
-		if generationChanged || connection != gsx.GPUConnectionUnknown {
-			s.serviceCrew.gpuConnection = connection
-		}
-		if generationChanged {
-			s.serviceCrew.gpuEstimated = false
-		}
+	baseline := generationChanged || update.Baseline || previous == nil
+	if !baseline && !update.ServicesChanged {
 		return
 	}
-	if !update.ServicesChanged {
-		return
-	}
-	gpuCue := s.serviceCrew.observeGPU(snapshot.Services["GPU"])
 	s.serviceCrew.services = snapshot.Services
 	// A single patch can describe several transitions without a wire order
 	for _, id := range slices.Sorted(maps.Keys(snapshot.Services)) {
@@ -319,8 +384,13 @@ func (s *state) observeServices(update gsx.RemoteUpdate) {
 		before := previous[id]
 		phase := servicePhase(service)
 		// GPU attachment can change while the service stays in the same phase
-		if id == "GPU" && gpuCue != "" {
-			s.queueCue(s.cfg, gpuCue, false, &snapshot.Generation)
+		cue := serviceRecording(id)
+		equipment := s.serviceCrew.equipmentFor(cue)
+		if equipment != nil && equipment.observe(service, before, snapshot.ServicesRevision, baseline) {
+			s.queueCue(s.cfg, equipmentCue(cue, equipment.reported), false, &snapshot.Generation)
+		} else if baseline {
+			// Initial service phases are already in progress
+			continue
 		} else {
 			switch phase {
 			case "requested", "waiting", "performing", "completing", "completed":
@@ -350,8 +420,8 @@ func servicePhase(service gsx.RemoteService) string {
 
 // Identify services whose physical equipment state matters in the status display
 func equipmentService(id string) bool {
-	switch strings.ToLower(id) {
-	case "gpu", "operatejetways", "operatestairs":
+	switch serviceRecording(id) {
+	case "gpu", "jetway", "stairs":
 		return true
 	default:
 		return false
@@ -380,8 +450,8 @@ func serviceStatus(service gsx.RemoteService) string {
 	if status != "" && !strings.EqualFold(status, progress) {
 		parts = append(parts, status)
 	}
-	if service.ID == "GPU" && service.Detail.Connected != gsx.GPUConnectionUnknown {
-		reported := string(service.Detail.Connected)
+	if report := equipmentReport(service); equipmentService(service.ID) && report != "" {
+		reported := string(report)
 		// The live status can already print the reported state with billing details
 		if !strings.HasPrefix(strings.ToLower(status)+" ", reported+" ") {
 			parts = append(parts, reported)
@@ -411,7 +481,8 @@ func (s *state) muteBeforeSelection(ctx context.Context, prefs config.Values) fu
 		return func() {}
 	}
 	ready, release := s.muteCrew(ctx, prefs, 20*time.Second)
-	waitForMute(ctx, ready)
+	// Give a cold watchdog its startup budget before Couatl can speak
+	waitForMute(ctx, ready, muteStartupTimeout)
 	return release
 }
 

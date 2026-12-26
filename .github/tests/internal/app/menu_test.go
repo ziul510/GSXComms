@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -703,6 +704,8 @@ func TestCouatlSelectionsWaitForMute(t *testing.T) {
 						done <- s.runService(t.Context(), page.Generation, s.cfg, "refueling", nil)
 					}
 				}()
+				// A cold scan can outlast the playback wait budget
+				time.Sleep(200 * time.Millisecond)
 				synctest.Wait()
 				if len(f.recorded()) != 0 || s.crewMute.active != 1 {
 					t.Error("command did not wait for the held mute watchdog")
@@ -794,6 +797,91 @@ func TestEquipmentToggleEstimateAcrossCrewRefreshAndReconnect(t *testing.T) {
 	}
 }
 
+// A connected baseline must override the initial crew estimate in either wire order
+func TestEquipmentRepliesFollowReports(t *testing.T) {
+	// Exercise every physical flag and the optional multiline status fallback
+	for _, tc := range []struct {
+		id, cue string
+		detail  string
+		status  string
+	}{
+		{"GPU", "gpu", `{"connected":true,"phase":{}}`, "Disconnected"},
+		{"OperateJetways", "jetway", `{"docked":true}`, ""},
+		{"OperateStairs", "stairs", `{"deployed":true}`, ""},
+		{"OperateStairs", "stairs", `{"phase":"deployed","connected":"false"}`, ""},
+		{"OperateJetways", "jetway", `{}`, "Jetway docked\n0:04:31 running $214"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			s, f := testCouatlState(t)
+			s.publishTransmissionPolicy()
+			// Model a full services replacement without changing the service phase
+			report := func(detail gsx.RemoteServiceDetail, status string, baseline bool) {
+				next := f.update(func(live *gsx.RemoteSnapshot) {
+					live.ServicesRevision++
+					live.Services = map[string]gsx.RemoteService{tc.id: {
+						ID: tc.id, State: "performing", CanTrigger: true, Detail: detail, StatusText: status,
+					}}
+				})
+				s.applyRemoteUpdate(gsx.RemoteUpdate{Snapshot: next, ServicesChanged: true, Baseline: baseline})
+			}
+			// Check each accepted command before any later confirmation
+			request := func(direction string) {
+				t.Helper()
+				// Only accepted requests should speak
+				if err := s.runService(t.Context(), 1, s.cfg, tc.id, nil); err != nil {
+					t.Fatal(err)
+				}
+				s.main.FrameFn()
+				// Catch duplicate replies even when the patch beats the command result
+				if len(s.audioQueue) != 1 || s.audioQueue[0].cue != tc.cue+direction {
+					t.Fatalf("wanted one %s%s reply, got %+v", tc.cue, direction, s.audioQueue)
+				}
+				s.audioQueue = nil
+			}
+			var detail gsx.RemoteServiceDetail
+			// Exercise optional wire fields through Couatl's tolerant decoder
+			if err := json.Unmarshal([]byte(tc.detail), &detail); err != nil {
+				t.Fatal(err)
+			}
+			report(detail, tc.status, true)
+			f.trigger = func(string) error { return nil }
+			request("-disconnect")
+			report(gsx.RemoteServiceDetail{Connected: gsx.GPUDisconnected}, "", false)
+			// Simulate a native reconnect before a second request
+			report(gsx.RemoteServiceDetail{Connected: gsx.GPUConnected}, "", false)
+			// The confirmation is silent, only the external action speaks
+			if len(s.audioQueue) != 1 || s.audioQueue[0].cue != tc.cue+"-connect" {
+				t.Fatalf("unexpected confirmation or missing native action: %+v", s.audioQueue)
+			}
+			s.audioQueue = nil
+			// Couatl can deliver the transition before the result
+			f.trigger = func(string) error {
+				report(gsx.RemoteServiceDetail{Connected: gsx.GPUDisconnected}, "", false)
+				return nil
+			}
+			request("-disconnect")
+		})
+	}
+}
+
+// Menu-only directions must override the default connect estimate
+func TestDirectionalEquipmentRows(t *testing.T) {
+	s, f := testCouatlState(t)
+	// Requests can be made before the service list contains these units
+	page := f.update(func(live *gsx.RemoteSnapshot) {
+		live.Menu = testPage(1, "Additional Services", "Retract Stairs")
+	})
+	// Use the actual pick path so only a successful selection can speak
+	if err := s.pick(t.Context(), page, 0, s.cfg); err != nil {
+		t.Fatal(err)
+	}
+	s.main.FrameFn()
+	// A blind toggle would announce deployment
+	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != "stairs-disconnect" {
+		t.Fatalf("wrong menu direction: %+v", s.audioQueue)
+	}
+}
+
 // A newly reported GPU state supersedes the estimate without repeating its cue
 func TestGPUReportSupersedesEstimate(t *testing.T) {
 	s, f := testCouatlState(t)
@@ -823,8 +911,9 @@ func TestGPUReportSupersedesEstimate(t *testing.T) {
 	report()
 	s.randomizeVoice()
 	request()
-	if len(s.audioQueue) != 1 || s.audioQueue[0].cue != gpuConnectCue {
-		t.Fatalf("first report or missing detail repeated a GPU cue: %+v", s.audioQueue)
+	// The last physical observation survives a voice change
+	if len(s.audioQueue) != 2 || s.audioQueue[1].cue != gpuDisconnectCue {
+		t.Fatalf("missing immediate GPU disconnect reply: %+v", s.audioQueue)
 	}
 	gpu.Detail.Connected = gsx.GPUDisconnected
 	report()

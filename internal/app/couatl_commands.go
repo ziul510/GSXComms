@@ -288,7 +288,7 @@ func (s *state) runService(ctx context.Context, generation uint64, prefs config.
 	}
 	s.async(func() {
 		s.log("GSX", fmt.Sprintf("Service %q request accepted", service.ID))
-		s.acknowledgeService(prefs, live, service.ID)
+		s.acknowledgeService(prefs, live, service.ID, gsx.GPUConnectionUnknown)
 	})
 	return s.waitAfterAction(ctx, live, service.ID, prefs, seen != nil)
 }

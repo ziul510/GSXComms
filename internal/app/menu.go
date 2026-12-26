@@ -312,8 +312,8 @@ func (s *state) pick(ctx context.Context, page gsx.RemoteSnapshot, index int, pr
 		}
 		// Operator, fuel and prompt answers do not request a new service
 		if err == nil && prefs != nil && live.Prompt == nil && !manualMenu(live.Menu) {
-			if id := menuServiceID(live, entry.Text); id != "" {
-				s.async(func() { s.acknowledgeService(prefs, live, id) })
+			if id, target := menuServiceID(live, entry.Text); id != "" {
+				s.async(func() { s.acknowledgeService(prefs, live, id, target) })
 			}
 		}
 		return err
@@ -327,17 +327,36 @@ func currentMenuTarget(live gsx.RemoteSnapshot, ref menuRef) bool {
 }
 
 // Recognize built-in services that Couatl exposes only as menu rows
-func menuServiceID(live gsx.RemoteSnapshot, label string) string {
-	if service, found := resolveService(live, label); found {
-		return service.ID
+func menuServiceID(live gsx.RemoteSnapshot, label string) (string, gsx.RemoteGPUConnection) {
+	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(label)), " service")
+	verb, object, _ := strings.Cut(name, " ")
+	var target gsx.RemoteGPUConnection
+	// Explicit menu actions tell us the direction even on the first request
+	switch verb {
+	case "connect", "dock", "deploy", "extend":
+		target = gsx.GPUConnected
+	case "disconnect", "undock", "retract", "remove", "dismiss", "release":
+		target = gsx.GPUDisconnected
 	}
-	name := serviceRecording(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(label)), " service"))
+	// Restrict directional matches to equipment rows
+	if target != "" && equipmentService(object) {
+		name = object
+	}
+	// Preserve exact custom names before trying built-in aliases
+	if service, found := resolveService(live, label); found {
+		return service.ID, target
+	}
+	// Directional rows can refer to a service registered under another ID
+	if service, found := resolveService(live, name); found {
+		return service.ID, target
+	}
+	name = serviceRecording(name)
 	for _, id := range config.Services {
 		if strings.EqualFold(id, name) {
-			return id
+			return id, target
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // Select the row the pilot clicked, even if the window has since redrawn

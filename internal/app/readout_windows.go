@@ -217,7 +217,7 @@ func (s *state) output(ctx context.Context, next playback) error {
 	// Mix into a copy so replaying a cached clip starts with the original samples.
 	pcm := bytes.Clone(next.pcm)
 	mixRadio(pcm, gain, static, next.rate, channels)
-	waitForMute(ctx, ready)
+	waitForMute(ctx, ready, 100*time.Millisecond)
 	if ctx.Err() != nil || !s.audioGenerationCurrent(next.gsxGeneration) {
 		return ctx.Err()
 	}
@@ -233,11 +233,11 @@ func (s *state) output(ctx context.Context, next playback) error {
 }
 
 // Bound the wait for the first watchdog scan before a selection or playback
-func waitForMute(ctx context.Context, ready <-chan struct{}) {
+func waitForMute(ctx context.Context, ready <-chan struct{}, timeout time.Duration) {
 	if ready == nil {
 		return
 	}
-	timer := time.NewTimer(100 * time.Millisecond)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ready:
@@ -307,11 +307,14 @@ func watchdog(dir string, restore bool) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// Match the watchdog warning deadline so a hung helper cannot block commands
+const muteStartupTimeout = 2500 * time.Millisecond
+
 // Run the mute window and report failures through the app log
 func (s *state) runMute(ctx context.Context, ready func()) {
 	const message = "Could not mute Couatl/GSX audio"
 	start := time.Now()
-	timer := time.AfterFunc(2500*time.Millisecond, func() {
+	timer := time.AfterFunc(muteStartupTimeout, func() {
 		if ctx.Err() == nil {
 			s.traceLevel("WARN", "AUDIO", "Mute watchdog has not replied after 2.5s")
 		}
