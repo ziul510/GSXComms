@@ -313,7 +313,7 @@ func TestRegionalCueUsesEnabledPacks(t *testing.T) {
 	s := &state{dir: dataDir, crewVoice: "male"}
 	for _, pack := range packs {
 		for _, name := range pack.accents {
-			pcm, rate := s.accentCue(dir, pack.name, name, "greeting", "", "female")
+			pcm, rate := s.accentCue(dir, pack.name, name, "greeting", "female")
 			if len(pcm) == 0 || rate <= 0 {
 				t.Errorf("could not decode greeting for %s", name)
 			}
@@ -321,23 +321,30 @@ func TestRegionalCueUsesEnabledPacks(t *testing.T) {
 	}
 	prefs := config.Defaults()
 	prefs.Put("installed_packs", []string{packs[0].name})
-	request := playback{prefs: prefs, location: &geo.Position{Country: "FR"}, cue: "jetway", voice: "male"}
+	request := playback{prefs: prefs, location: &geo.Position{Country: "FR"}, cue: "boarding", voice: "male"}
 	american, _, name := s.regionalCue(request)
 	// Request the same cue twice to check that the decoder cache reuses the sample buffer.
 	again, rate, cachedName := s.regionalCue(request)
 	if name != "American" || cachedName != name || len(again) == 0 || len(again)%4 != 0 || &again[0] != &american[0] || rate == 0 {
 		t.Fatal("expected cached stereo PCM")
 	}
-	request.option = "Disconnect jetway"
-	disconnected, _, _ := s.regionalCue(request)
-	if len(american) == 0 || len(disconnected) == 0 || bytes.Equal(american, disconnected) {
-		t.Fatal("expected different American fallback clips for connect and disconnect")
-	}
 	prefs.Put("force_accent", "British")
-	request.option = ""
 	british, _, name := s.regionalCue(request)
 	if name != "British" || len(british) == 0 || bytes.Equal(american, british) {
 		t.Fatal("forced accent did not override the location and default")
+	}
+	// A generic equipment request cannot default to an archived directional clip
+	for _, equipment := range []string{"gpu", "jetway", "stairs"} {
+		if pcm, rate := s.accentCue(dir, packs[0].name, "British", equipment, "male"); len(pcm) != 0 || rate != 0 {
+			t.Errorf("%s unexpectedly resolved to a recording", equipment)
+		}
+	}
+	for _, equipment := range []string{"gpu", "jetway", "stairs"} {
+		connect, _, _ := s.regionalCue(playback{prefs: prefs, cue: equipment + "-connect", voice: "male"})
+		disconnect, _, _ := s.regionalCue(playback{prefs: prefs, cue: equipment + "-disconnect", voice: "male"})
+		if len(connect) == 0 || len(disconnect) == 0 || bytes.Equal(connect, disconnect) {
+			t.Fatalf("expected distinct %s recordings from the enabled pack", equipment)
+		}
 	}
 	prefs.Put("installed_packs", []string{})
 	if pcm, _, name := s.regionalCue(request); len(pcm) != 0 || name != "" {

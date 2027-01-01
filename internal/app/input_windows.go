@@ -165,9 +165,26 @@ func (s *state) keyboardEvent(key uint32, down bool) {
 			return
 		}
 		if key == captureKey.Load() {
+			// Prompt typing belongs to the foreground field, but key-up must end PTT
+			if down && s.promptInputFocused() {
+				foreground, _, _ := user.NewProc("GetForegroundWindow").Call()
+				if foreground != 0 && foreground == windowByTitle("GSXComms") {
+					return
+				}
+			}
 			s.record(down)
 		}
 	})
+}
+
+// Match the current prompt field even when go-gui scopes its ID to the overlay
+func (s *state) promptInputFocused() bool {
+	if s.live.Prompt == nil {
+		return false
+	}
+	id := promptInputID(s.live.Prompt.Token)
+	focus := s.main.FocusID()
+	return focus == id || strings.HasSuffix(focus, ":"+id)
 }
 
 func (s *state) rebind(parent *gui.Window) {
