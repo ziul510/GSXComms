@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	glyph "github.com/go-gui-org/go-glyph"
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/ziul510/GSXCommsGo/internal/config"
 	"github.com/ziul510/GSXCommsGo/internal/models"
@@ -163,20 +165,24 @@ func (setup *speechSetup) localCard(s *state, w *gui.Window, id, label string, s
 			setup.useProvider(s, w, id, nil)
 		}))
 	}
-	other := "parakeet"
-	if id == other {
-		other = "orukeet"
-	}
 	// Keep recovery for partial files and protect the last working local model
-	if status.cached && setup.running != id && !loading && (!status.ready || (!inUse && setup.local[other].ready)) {
-		actions = append(actions, modelButton("delete-"+id, "Delete", 68, busy, func() {
-			setup.runLocal(s, w, id, "Deleting", nil)
-		}))
+	if setup.canDeleteModel(s, id) {
+		name := "Orukeet"
+		// Use the name shown in the card when announcing its delete action
+		if id == "parakeet" {
+			name = "NVIDIA Parakeet"
+		}
+		actions = append(actions, setup.modelDeleteButton(s, w, id, name, "Hold to delete", busy))
 	}
 	return speechCard(label, note, actions...)
 }
 
 func modelButton(id, label string, width float32, disabled bool, click func()) gui.View {
+	return gui.Button(modelButtonConfig(id, label, width, disabled, click))
+}
+
+// Share the compact action style with named model delete buttons
+func modelButtonConfig(id, label string, width float32, disabled bool, click func()) gui.ButtonCfg {
 	control := sizedButtonConfig(id, label, width, 11, label == "Use", disabled, click)
 	control.Height, control.Radius = 30, gui.RadiusPx(3)
 	control.HAlign = gui.Some(gui.HAlignCenter)
@@ -192,7 +198,89 @@ func modelButton(id, label string, width float32, disabled bool, click func()) g
 		control.SizeBorder = gui.BorderPx(1)
 		control.Colors.Border, control.Colors.BorderFocus = elevated, accent
 	}
+	return control
+}
+
+// Allow cleanup of partial files and protect models still needed by the app
+func (setup *speechSetup) canDeleteModel(s *state, id string) bool {
+	status := setup.local[id]
+	// A busy model must stay on disk until its operation ends
+	if !status.cached || setup.running == id || s.speechLoading == id {
+		return false
+	}
+	// Partial files can be cleared even when their model is selected
+	if !status.ready {
+		return true
+	}
+	// Only a spare recognizer may be removed after a complete download
+	switch id {
+	case "parakeet":
+		return config.Get[string](s.cfg, "speech_provider") != id && setup.local["orukeet"].ready
+	case "orukeet":
+		return config.Get[string](s.cfg, "speech_provider") != id && setup.local["parakeet"].ready
+	default:
+		return false
+	}
+}
+
+const modelDeleteConfirmID = "confirm-model-delete"
+
+// Keep deletion guarded when a screen reader invokes the hold button directly
+func (setup *speechSetup) modelDeleteButton(s *state, w *gui.Window, id, name, label string, disabled bool) gui.View {
+	action := "Delete " + name + " model"
+	control := modelButtonConfig("delete-"+id, "Delete", 0, disabled, func() {
+		w.Dialog(gui.DialogCfg{
+			DialogType: gui.DialogCustom, FocusID: modelDeleteConfirmID, Title: action + "?",
+			// Keep the confirmation inside the minimum-width Settings window
+			Width: 400,
+			CustomView: func(w *gui.Window) gui.View {
+				return gui.Column(gui.ContainerCfg{
+					// Take initial focus away from the text and skip to the buttons on Tab
+					ID: modelDeleteConfirmID, Focusable: true, FocusSkip: true,
+					A11YRole: gui.AccessRoleGroup, A11YCfg: gui.A11YCfg{A11YLabel: action + "?"},
+					Sizing: gui.FillFit, Padding: gui.NoPadding, SizeBorder: gui.NoBorder,
+					Content: []gui.View{
+						gui.Text(gui.TextCfg{
+							Mode: gui.TextModeWrap,
+							Text: action + " files from this computer?",
+						}),
+						gui.Row(gui.ContainerCfg{
+							Sizing: gui.FillFit, HAlign: gui.HAlignEnd, Padding: gui.NoPadding,
+							SizeBorder: gui.NoBorder, Spacing: gui.SpacingPx(8),
+							Content: []gui.View{
+								button(modelDeleteConfirmID+"-no", "Cancel", 0, false, false, w.DialogDismiss),
+								button(modelDeleteConfirmID+"-yes", "Delete", 0, true, false, func() {
+									w.DialogDismiss()
+									// The model may have become active while confirmation was open
+									if !w.CloseRequested() && !setup.savingProvider && setup.canDeleteModel(s, id) {
+										setup.runLocal(s, w, id, "Deleting", nil)
+									}
+								}),
+							},
+						}),
+					},
+				})
+			},
+		})
+	})
+	// Restore the deliberate hold while retaining confirmation for assistive activation
+	control.HoldDuration = 750 * time.Millisecond
+	control.A11YLabel = action
+	control.A11YDescription = "Activate to open a confirmation dialog"
+	control.Content = []gui.View{text(label, 11, red)}
 	return gui.Button(control)
+}
+
+var downloadDigits = glyph.FontFeatures{OpenTypeFeatures: []glyph.FontFeature{{Tag: "tnum", Value: 1}}}
+
+// Keep changing download digits the same width without restyling other statuses
+func speechStatusText(note string, color gui.Color, mode gui.TextMode) gui.View {
+	style := labelStyle(11, color)
+	// Only progress messages need tabular figures
+	if strings.HasPrefix(note, "Downloading ") {
+		style.Features = &downloadDigits
+	}
+	return gui.Text(gui.TextCfg{Text: note, TextStyle: style, Mode: mode})
 }
 
 func speechCard(label, note string, actions ...gui.View) gui.View {
@@ -204,7 +292,7 @@ func speechCard(label, note string, actions ...gui.View) gui.View {
 	content := []gui.View{row}
 	// Keep recovery messages below the actions so long errors do not crowd the buttons.
 	if note != "" {
-		content = append(content, wrapped(note, 11, muted))
+		content = append(content, speechStatusText(note, muted, gui.TextModeWrap))
 	}
 	return gui.Column(outlinedCard(card, gui.PadVH(8, 10), 4, content...))
 }
