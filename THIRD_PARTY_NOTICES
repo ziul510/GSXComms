@@ -2246,7 +2246,7 @@ infringement, or inducement of patent infringement, then any patent
 rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
-========== golang.org/x/sys v0.50.0 (BSD-3-Clause) ==========
+========== golang.org/x/sys v0.51.0 (BSD-3-Clause) ==========
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without
@@ -2297,7 +2297,7 @@ infringement, or inducement of patent infringement, then any patent
 rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
-========== golang.org/x/text v0.44.0 (BSD-3-Clause) ==========
+========== golang.org/x/text v0.45.0 (BSD-3-Clause) ==========
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without

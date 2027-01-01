@@ -266,7 +266,7 @@
       ]
     },
     "golang.org/x/sys": {
-      "version": "v0.50.0",
+      "version": "v0.51.0",
       "license": "BSD-3-Clause",
       "files": [
         "LICENSE",
@@ -274,7 +274,7 @@
       ]
     },
     "golang.org/x/text": {
-      "version": "v0.44.0",
+      "version": "v0.45.0",
       "license": "BSD-3-Clause",
       "files": [
         "LICENSE",
